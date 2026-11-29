@@ -944,8 +944,10 @@ test('resolveApiBase prevents localhost/self-origin loops on Cloudflare Pages, r
   assert.ok(resolveApiBase('', pagesProdLoc, false).configError?.includes('VITE_API_BASE_URL'));
   assert.ok(resolveApiBase('undefined', pagesPreviewLoc, false).configError?.includes('Cloudflare Worker'));
 
-  // Cloudflare Pages pointing back to itself fails loudly with actionable configError
+  // Cloudflare Pages pointing back to itself or ANY *.pages.dev frontend fails loudly with actionable configError
   assert.ok(resolveApiBase('https://buddy-elder-ai.pages.dev', pagesProdLoc, false).configError?.includes('Cloudflare Pages'));
+  assert.ok(resolveApiBase('https://buddy-ai-agent.pages.dev', pagesPreviewLoc, false).configError?.includes('Cloudflare Pages'));
+  assert.ok(resolveApiBase('https://buddy-ai-agent-api.<your-subdomain>.workers.dev', pagesProdLoc, false).configError?.includes('placeholder'));
 
   // Cloudflare Pages with Worker API URL resolves cleanly
   assert.equal(resolveApiBase(workerApiUrl, pagesProdLoc, false).baseUrl, workerApiUrl);
@@ -1002,6 +1004,21 @@ test('resolveApiBase prevents localhost/self-origin loops on Cloudflare Pages, r
     await assert.rejects(
       () => checkBackendHealth(),
       (err: unknown) => err instanceof ApiError && err.status === 503
+    );
+
+    globalThis.fetch = (async () =>
+      new Response('', {
+        status: 405,
+        headers: { 'Content-Type': 'text/plain' },
+      })) as typeof fetch;
+
+    await assert.rejects(
+      () => apiRequest('/api/auth/login', { method: 'POST', body: { email: 'a@b.com', password: 'secret' } }),
+      (err: unknown) =>
+        err instanceof ApiError &&
+        err.status === 405 &&
+        err.code === 'METHOD_NOT_ALLOWED' &&
+        err.message.includes('Cloudflare Worker')
     );
 
     globalThis.fetch = (async () =>

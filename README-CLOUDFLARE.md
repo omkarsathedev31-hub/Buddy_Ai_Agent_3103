@@ -3,7 +3,7 @@
 Zero hosting budget architecture:
 1. **Frontend (React + Vite)** -> **Cloudflare Pages** (`dist/`, SPA fallback via `public/_redirects`)
 2. **Backend API (TypeScript Web-Standard Router)** -> **Cloudflare Workers** (`server/worker.ts`, `wrangler.jsonc`)
-3. **Database (SQLite-compatible)** -> **Cloudflare D1** (`buddy-ai-agent-db`, ID `82e419cd-236a-41cd-a27e-2a7e9feeaddb`, binding `DB`, schema `migrations/0001_initial_schema.sql`)
+3. **Database (SQLite-compatible)** -> **Cloudflare D1** (`buddy-ai-agent-db`, ID `82e419cd-236a-41cd-a27e-2a7e9feeaddb`, binding `DB`, schema `migrations/`)
 4. **Google Gemini API Key & Secrets** -> **Cloudflare Worker Encrypted Secrets** (`wrangler secret put`)
 5. **Local Development** -> `npm run dev` (Node HTTP + Vite + local SQLite on port `3000`)
 
@@ -16,7 +16,7 @@ Zero hosting budget architecture:
 - **D1 Binding**: `DB`
 - **D1 Database Name**: `buddy-ai-agent-db`
 - **D1 Database ID**: `82e419cd-236a-41cd-a27e-2a7e9feeaddb`
-- **D1 Migrations Directory**: `migrations/` (`0001_initial_schema.sql`, all 20 tables + 9 indexes)
+- **D1 Migrations Directory**: `migrations/` (`0001_initial_schema.sql` + `0002_user_preferences_and_auth_indexes.sql`, all 21 tables + 15 indexes)
 - **Worker Vars**:
   - `NODE_ENV=production`
   - `GEMINI_MODEL=gemini-2.5-flash`
@@ -47,7 +47,7 @@ npm run build
    ```bash
    npx wrangler login
    ```
-2. Apply the D1 schema (`migrations/0001_initial_schema.sql`) to your remote database `buddy-ai-agent-db`:
+2. Apply the D1 migrations (`migrations/0001_initial_schema.sql` and `migrations/0002_user_preferences_and_auth_indexes.sql`) to your remote database `buddy-ai-agent-db`:
    ```bash
    npm run db:migrate:remote
    ```
@@ -61,7 +61,7 @@ npm run build
 
 ## 4. Migrate Existing SQLite Data (Preserving User Accounts & History)
 
-If you have an existing SQLite database (`data/buddy-elder.db` or downloaded backup) from a prior deployment, export and import all 20 tables non-destructively (`readOnly` SQLite open + idempotent `INSERT OR IGNORE` + automated 20-table row-count parity verification):
+If you have an existing SQLite database (`data/buddy-elder.db` or downloaded backup) from a prior deployment, export and import all 21 tables non-destructively (`readOnly` SQLite open + idempotent `INSERT OR IGNORE` + automated 21-table row-count parity verification):
 
 ```bash
 # 1. Keep a safe local backup first
@@ -99,6 +99,12 @@ npx wrangler secret put ADMIN_PASSCODE
 npx wrangler secret put BUDDY_MESSAGING_NUMBER
 ```
 
+### Cloudflare Dashboard Settings (Worker `buddy-ai-agent-api`)
+In **Cloudflare Dashboard -> Workers & Pages -> `buddy-ai-agent-api` -> Settings**:
+- **Bindings -> D1 database**: Variable name `DB` -> Database `buddy-ai-agent-db` (`82e419cd-236a-41cd-a27e-2a7e9feeaddb`).
+- **Variables and Secrets (Secrets — encrypted)**: `GEMINI_API_KEY`, `JWT_SECRET` (32+ chars), `ADMIN_PASSCODE`, and optional `BUDDY_MESSAGING_NUMBER`.
+- **Variables and Secrets (Plaintext vars)**: `NODE_ENV=production`, `GEMINI_MODEL=gemini-2.5-flash`, `GEMINI_FALLBACK_MODEL=gemini-2.5-flash-lite`, `APP_URL`, and `ALLOWED_ORIGINS` (include your exact `*.pages.dev` and preview URLs).
+
 Deploy the Cloudflare Worker backend:
 ```bash
 npm run worker:deploy
@@ -116,26 +122,31 @@ Confirm `ok: true`, `database.engine: "d1"`, `database.ok: true`, `ai.configured
 ## 6. Build & Deploy Frontend to Cloudflare Pages
 
 ### Option A: Direct Wrangler CLI Deploy
-Replace `<your-subdomain>` with your actual Worker subdomain from Step 5:
+Replace `<your-subdomain>` with your actual Worker subdomain from Step 5 (never omit `VITE_API_BASE_URL` and never point it to `*.pages.dev`):
 ```bash
 VITE_API_BASE_URL=https://buddy-ai-agent-api.<your-subdomain>.workers.dev npm run pages:build
 npx wrangler pages deploy dist --project-name buddy-ai-agent
 ```
+(If your Pages project is named `buddy-ai-agent-3103`, pass `--project-name buddy-ai-agent-3103`; `wrangler.jsonc` already allows both `buddy-ai-agent.pages.dev` and `buddy-ai-agent-3103.pages.dev` and their preview subdomains in `ALLOWED_ORIGINS`.)
 
 ### Option B: Cloudflare Pages Git Integration (Dashboard)
 - **Framework preset**: Vite (or None)
 - **Build command**: `npm run build`
 - **Build output directory**: `dist`
-- **Environment variable (Production & Preview)**:
+- **Environment variable (Production & Preview — trigger a new deploy after saving)**:
   - `VITE_API_BASE_URL` = `https://buddy-ai-agent-api.<your-subdomain>.workers.dev`
 
-SPA navigation fallback is pre-configured via `public/_redirects` (`/* /index.html 200`), which `vite build` copies into `dist/_redirects`.
+### Same-Origin Pages Fallback (`functions/api/[[path]].ts`)
+- `functions/api/[[path]].ts` prevents Cloudflare Pages static hosting from returning `HTTP 405 Method Not Allowed` if any `/api/*` request lands on the Pages domain.
+- In Cloudflare Pages **Settings -> Functions / Bindings**, you may optionally add either a **Service Binding** named `API` pointing to Worker `buddy-ai-agent-api` or a Pages environment variable `BACKEND_API_URL=https://buddy-ai-agent-api.<your-subdomain>.workers.dev` so same-origin `/api/*` requests also proxy seamlessly to your Worker.
+- SPA navigation fallback is pre-configured via `public/_redirects` (`/* /index.html 200`), which `vite build` copies into `dist/_redirects`.
 
 ---
 
 ## 7. Post-Deploy Verification Checklist
-1. Open your Cloudflare Pages URL (`https://buddy-ai-agent.pages.dev`) and inspect `GET <worker-url>/api/health` -> HTTP `200` JSON with `database.engine === "d1"`.
-2. Register a new account (or log in as a migrated user with original credentials) and verify invalid credentials return `401`.
-3. Refresh the browser -> verify `/api/auth/session` returns `authenticated: true`.
-4. Open every protected feature: Ask Buddy (`/api/ai/conversations`), Learn Tech (`/api/lessons`), Is This Safe? (`/api/scam/analyze`), Daily Check-In (`/api/checkins`), Reminders (`/api/reminders`), Settings (`/api/settings`), and Admin Console (`/api/admin/overview`).
-5. Confirm unmatched `/api/*` paths return JSON `404` (never HTML) and responses carry proper CORS headers for your Pages origin.
+1. Open your Cloudflare Pages URL (`https://buddy-ai-agent.pages.dev` or `https://buddy-ai-agent-3103.pages.dev`) and inspect `GET <worker-url>/api/health` -> HTTP `200` JSON with `database.engine === "d1"`.
+2. Verify `OPTIONS` preflight + `POST <worker-url>/api/auth/login` returns `200` (valid credentials) or `401` (invalid credentials), never `405`.
+3. Register a new account (or log in as a migrated user with original credentials) and test forgot-password/logout flows.
+4. Refresh the browser -> verify `/api/auth/session` returns `authenticated: true`.
+5. Open every protected feature: Ask Buddy (`/api/ai/conversations`), Learn Tech (`/api/lessons`), Is This Safe? (`/api/scam/analyze`), Daily Check-In (`/api/checkins`), Reminders (`/api/reminders`), Settings (`/api/settings`), and Admin Console (`/api/admin/overview`).
+6. Confirm unmatched `/api/*` paths return JSON `404` (never HTML) and responses carry proper CORS headers for your Pages origin.

@@ -5,13 +5,14 @@ import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 
 /**
- * FK-safe insertion order across all 20 Buddy Elder AI tables.
+ * FK-safe insertion order across all 21 Buddy Elder AI tables.
  * Parent tables precede child tables so D1 foreign keys succeed without toggling PRAGMA.
  */
 export const MIGRATION_TABLES = [
   'users',
   'system_config',
   'user_settings',
+  'user_preferences',
   'sessions',
   'password_resets',
   'emergency_contacts',

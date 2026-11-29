@@ -120,7 +120,11 @@ function compileRoute(method: string, pattern: string, handlers: RouteHandler[])
 }
 
 function matchRoute(entry: RouteEntry, method: string, pathname: string): Record<string, string> | null {
-  if (entry.method !== method && entry.method !== 'ALL') {
+  const matchesMethod =
+    entry.method === method ||
+    entry.method === 'ALL' ||
+    (method === 'HEAD' && entry.method === 'GET');
+  if (!matchesMethod) {
     return null;
   }
   const pathSegs = splitSegments(pathname);
@@ -281,10 +285,14 @@ export class WebRouter {
             nextCalled = true;
           });
           if (res.headersSent || !nextCalled) {
-            return res.toResponse();
+            break;
           }
         }
-        return res.toResponse();
+        const routeRes = res.toResponse();
+        if (req.method === 'HEAD') {
+          return new Response(null, { status: routeRes.status, headers: routeRes.headers });
+        }
+        return routeRes;
       }
 
       // Default 404 JSON for unmatched routes

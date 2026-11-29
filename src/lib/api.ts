@@ -106,6 +106,10 @@ function normalizeBareBackendUrl(cleaned: string): string {
   return cleaned;
 }
 
+function hasPlaceholderBackendHost(raw: string): boolean {
+  return /[<>]/.test(raw) || /\byour-subdomain\b/i.test(raw);
+}
+
 export function buildApiUrl(baseUrl: string, path: string): string {
   const cleanBase = baseUrl.trim().replace(/\/+$/, '').replace(/(?:\/api)+$/i, '');
   const withLeadingSlash = (path.startsWith('/') ? path : `/${path}`).replace(/\/{2,}/g, '/');
@@ -134,6 +138,14 @@ export function resolveApiBase(
       };
     }
     return { baseUrl: '' };
+  }
+
+  if (hasPlaceholderBackendHost(rawStr)) {
+    return {
+      baseUrl: '',
+      configError:
+        'VITE_API_BASE_URL still contains a placeholder (<your-subdomain>). Replace it with your actual Cloudflare Worker URL and redeploy.',
+    };
   }
 
   const stripped = rawStr.replace(/\/+$/, '').replace(/(?:\/api)+$/i, '');
@@ -182,16 +194,25 @@ export function resolveApiBase(
     };
   }
 
-  // On Cloudflare Pages static hosts, never loop API calls back onto the Pages origin itself
+  // Never allow VITE_API_BASE_URL to point to any Cloudflare Pages static host (*.pages.dev)
+  // or loop back onto a non-local frontend origin itself (which triggers HTTP 405 on POST /api/*).
+  if (isCloudflarePagesHostname(parsed.hostname)) {
+    return {
+      baseUrl: '',
+      configError:
+        'VITE_API_BASE_URL points to a Cloudflare Pages frontend (*.pages.dev). Configure it to your Cloudflare Worker API URL (for example https://buddy-ai-agent-api.<subdomain>.workers.dev).',
+    };
+  }
+
   if (
     currentLocation &&
-    isCloudflarePagesHostname(currentLocation.hostname) &&
+    !isLocalHostname(currentLocation.hostname) &&
     parsed.origin.toLowerCase() === currentLocation.origin.toLowerCase()
   ) {
     return {
       baseUrl: '',
       configError:
-        'VITE_API_BASE_URL points to the Cloudflare Pages frontend itself. Configure it to your Cloudflare Worker API URL (for example https://buddy-ai-agent-api.<subdomain>.workers.dev).',
+        'VITE_API_BASE_URL points to the frontend website origin instead of the backend API Worker.',
     };
   }
 
@@ -230,6 +251,7 @@ function defaultCodeForStatus(status: number): string | undefined {
   if (status === 401) return 'AUTH_ERROR';
   if (status === 403) return 'FORBIDDEN_ERROR';
   if (status === 404) return 'NOT_FOUND';
+  if (status === 405) return 'METHOD_NOT_ALLOWED';
   if (status === 429) return 'RATE_LIMIT';
   if (status === 503) return 'SERVICE_UNAVAILABLE';
   if (status === 504) return 'TIMEOUT_ERROR';
@@ -467,6 +489,18 @@ export async function apiRequest<T>(
       );
     }
     if (!res.ok) {
+      if (res.status === 405) {
+        const targetOrigin = targetUrl.startsWith('http')
+          ? new URL(targetUrl).origin
+          : typeof window !== 'undefined'
+          ? window.location.origin
+          : 'the current host';
+        throw new ApiError(
+          `API request (${method} ${normalizedPath}) received HTTP 405 Method Not Allowed from ${targetOrigin}. This occurs when API calls hit the static Cloudflare Pages frontend instead of the Cloudflare Worker backend. Set VITE_API_BASE_URL to your Cloudflare Worker URL and redeploy.`,
+          405,
+          'METHOD_NOT_ALLOWED'
+        );
+      }
       throw new ApiError(
         trimmed || `Request failed with status ${res.status}.`,
         res.status,
