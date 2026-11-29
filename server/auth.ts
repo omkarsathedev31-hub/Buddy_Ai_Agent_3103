@@ -1,16 +1,13 @@
 import crypto from 'node:crypto';
-import type { NextFunction, Request, Response } from 'express';
 import type { PublicUser, UserRole, UserSettings } from '../shared/types.ts';
 import { getDb } from './db.ts';
-import { getAdminPasscode, getJwtSecret } from './env.ts';
+import { getAdminPasscode, getJwtSecret, getRuntimeEnvVar } from './env.ts';
+import type { RouteNext, RouterRequest, RouterResponse } from './router.ts';
 
 export const SESSION_COOKIE_NAME = 'buddy_session';
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
-export interface AuthenticatedRequest extends Request {
-  user?: PublicUser;
-  sessionTokenHash?: string;
-}
+export type AuthenticatedRequest = RouterRequest;
 
 export interface AuthJwtPayload {
   sub: string;
@@ -128,17 +125,18 @@ export function hashToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
-export function pruneExpiredSessions(): void {
+export async function pruneExpiredSessions(): Promise<void> {
   const db = getDb();
   const nowIso = new Date().toISOString();
-  db.prepare(`DELETE FROM sessions WHERE expires_at <= ?`).run(nowIso);
+  await db.execute(`DELETE FROM sessions WHERE expires_at <= ?`, [nowIso]);
 }
 
-export function createSession(userId: string): { token: string; expiresAt: string } {
+export async function createSession(userId: string): Promise<{ token: string; expiresAt: string }> {
   const db = getDb();
-  const userRow = db
-    .prepare(`SELECT id, email, role FROM users WHERE id = ? LIMIT 1`)
-    .get(userId) as { id: string; email: string; role: UserRole } | undefined;
+  const userRow = await db.queryOne<{ id: string; email: string; role: UserRole }>(
+    `SELECT id, email, role FROM users WHERE id = ? LIMIT 1`,
+    [userId]
+  );
   if (!userRow) {
     throw new Error('Cannot create session for unknown user.');
   }
@@ -160,37 +158,40 @@ export function createSession(userId: string): { token: string; expiresAt: strin
   });
   const tokenHash = hashToken(token);
 
-  // Clean up expired sessions opportunistically when issuing a new session
-  db.prepare(`DELETE FROM sessions WHERE expires_at <= ?`).run(nowIso);
-  db.prepare(
-    `INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?)`
-  ).run(sessionId, userId, tokenHash, expiresAt, nowIso);
+  await db.batch([
+    { sql: `DELETE FROM sessions WHERE expires_at <= ?`, params: [nowIso] },
+    {
+      sql: `INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?)`,
+      params: [sessionId, userId, tokenHash, expiresAt, nowIso],
+    },
+  ]);
+
   return { token, expiresAt };
 }
 
-export function deleteSessionByHash(tokenHash: string): void {
+export async function deleteSessionByHash(tokenHash: string): Promise<void> {
   const db = getDb();
-  db.prepare(`DELETE FROM sessions WHERE token_hash = ?`).run(tokenHash);
+  await db.execute(`DELETE FROM sessions WHERE token_hash = ?`, [tokenHash]);
 }
 
-export function isHttpsRequest(req: Request): boolean {
+export function isHttpsRequest(req: RouterRequest): boolean {
   const rawForwardedProto = req.headers['x-forwarded-proto'];
-  const protoVal = Array.isArray(rawForwardedProto) ? rawForwardedProto[0] : rawForwardedProto;
-  if (typeof protoVal === 'string') {
-    const firstProto = protoVal.split(',')[0].trim().toLowerCase();
+  if (typeof rawForwardedProto === 'string') {
+    const firstProto = rawForwardedProto.split(',')[0].trim().toLowerCase();
     if (firstProto === 'https') return true;
     if (firstProto === 'http') return false;
   }
+
+  const cfVisitor = req.headers['cf-visitor'];
+  if (typeof cfVisitor === 'string' && cfVisitor.includes('"https"')) {
+    return true;
+  }
+
   if (req.secure || req.protocol === 'https') return true;
 
   const rawForwardedHost = req.headers['x-forwarded-host'];
-  const forwardedHost =
-    typeof rawForwardedHost === 'string'
-      ? rawForwardedHost.split(',')[0]?.trim()
-      : Array.isArray(rawForwardedHost)
-      ? rawForwardedHost[0]?.split(',')[0]?.trim()
-      : undefined;
-  const host = forwardedHost || req.headers.host || '';
+  const forwardedHost = typeof rawForwardedHost === 'string' ? rawForwardedHost.split(',')[0]?.trim() : undefined;
+  const host = forwardedHost || req.headers.host || req.url.host || '';
   const isLocalHost = /^(localhost|127\.0\.0\.1|\[::1\]|::1)(:\d+)?$/i.test(host);
 
   if (isLocalHost) {
@@ -200,17 +201,13 @@ export function isHttpsRequest(req: Request): boolean {
   if (typeof req.headers.origin === 'string' && req.headers.origin.startsWith('https://')) return true;
   if (typeof req.headers.referer === 'string' && req.headers.referer.startsWith('https://')) return true;
 
-  if (
-    process.env.APP_URL?.startsWith('https://') ||
-    Boolean(process.env.RAILWAY_PUBLIC_DOMAIN) ||
-    Boolean(process.env.VERCEL)
-  ) {
+  if (getRuntimeEnvVar('APP_URL')?.startsWith('https://')) {
     return true;
   }
   return false;
 }
 
-export function setSessionCookie(req: Request, res: Response, token: string): void {
+export function setSessionCookie(req: RouterRequest, res: RouterResponse, token: string): void {
   const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
   const isHttps = isHttpsRequest(req);
   const parts = [
@@ -227,14 +224,9 @@ export function setSessionCookie(req: Request, res: Response, token: string): vo
   res.setHeader('Set-Cookie', parts.join('; '));
 }
 
-export function clearSessionCookie(req: Request, res: Response): void {
+export function clearSessionCookie(req: RouterRequest, res: RouterResponse): void {
   const isHttps = isHttpsRequest(req);
-  const parts = [
-    `${SESSION_COOKIE_NAME}=`,
-    'Path=/',
-    'HttpOnly',
-    'Max-Age=0',
-  ];
+  const parts = [`${SESSION_COOKIE_NAME}=`, 'Path=/', 'HttpOnly', 'Max-Age=0'];
   if (isHttps) {
     parts.push('SameSite=None', 'Secure', 'Partitioned');
   } else {
@@ -268,13 +260,12 @@ function isUsableTokenValue(val: string | undefined | null): val is string {
   return true;
 }
 
-export function extractSessionCookies(req: Request): string[] {
+export function extractSessionCookies(req: RouterRequest): string[] {
   const cookieHeader = req.headers.cookie;
   if (!cookieHeader) return [];
-  const joined = Array.isArray(cookieHeader) ? cookieHeader.join('; ') : cookieHeader;
   const values: string[] = [];
   const seen = new Set<string>();
-  for (const part of joined.split(';')) {
+  for (const part of cookieHeader.split(';')) {
     const idx = part.indexOf('=');
     if (idx <= 0) continue;
     const key = part.slice(0, idx).trim();
@@ -299,7 +290,7 @@ export interface AuthTokenCandidate {
   source: 'bearer' | 'cookie';
 }
 
-export function extractCandidateTokens(req: Request): AuthTokenCandidate[] {
+export function extractCandidateTokens(req: RouterRequest): AuthTokenCandidate[] {
   const candidates: AuthTokenCandidate[] = [];
   const seen = new Set<string>();
 
@@ -322,11 +313,11 @@ export function extractCandidateTokens(req: Request): AuthTokenCandidate[] {
   return candidates;
 }
 
-export function extractToken(req: Request): string | null {
+export function extractToken(req: RouterRequest): string | null {
   return extractCandidateTokens(req)[0]?.token ?? null;
 }
 
-export function hasSessionCookieHeader(req: Request): boolean {
+export function hasSessionCookieHeader(req: RouterRequest): boolean {
   return extractSessionCookies(req).length > 0;
 }
 
@@ -341,28 +332,27 @@ export type SessionValidationResult =
       status: 'not_found' | 'expired' | 'inactive';
     };
 
-export function validateSessionToken(token: string): SessionValidationResult {
+export async function validateSessionToken(token: string): Promise<SessionValidationResult> {
   const jwtCheck = verifyAuthJwt(token);
   const tokenHash = hashToken(token);
   if (!jwtCheck.valid) {
     if (jwtCheck.reason === 'expired') {
-      deleteSessionByHash(tokenHash);
+      await deleteSessionByHash(tokenHash);
       return { status: 'expired' };
     }
     return { status: 'not_found' };
   }
 
   const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT u.id, u.email, u.name, u.phone, u.role, u.language, u.is_active, u.created_at, s.id as session_id, s.expires_at
-       FROM sessions s
-       JOIN users u ON u.id = s.user_id
-       WHERE s.token_hash = ?`
-    )
-    .get(tokenHash) as
-    | (Omit<PublicUser, 'is_active'> & { is_active: number; session_id: string; expires_at: string })
-    | undefined;
+  const row = await db.queryOne<
+    Omit<PublicUser, 'is_active'> & { is_active: number; session_id: string; expires_at: string }
+  >(
+    `SELECT u.id, u.email, u.name, u.phone, u.role, u.language, u.is_active, u.created_at, s.id as session_id, s.expires_at
+     FROM sessions s
+     JOIN users u ON u.id = s.user_id
+     WHERE s.token_hash = ?`,
+    [tokenHash]
+  );
 
   if (!row || row.id !== jwtCheck.payload.sub) {
     return { status: 'not_found' };
@@ -371,7 +361,7 @@ export function validateSessionToken(token: string): SessionValidationResult {
   const expiresMs = new Date(row.expires_at).getTime();
   const nowMs = Date.now();
   if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) {
-    deleteSessionByHash(tokenHash);
+    await deleteSessionByHash(tokenHash);
     return { status: 'expired' };
   }
 
@@ -379,11 +369,10 @@ export function validateSessionToken(token: string): SessionValidationResult {
     return { status: 'inactive' };
   }
 
-  // Sliding expiration: extend session when less than half the 7-day window remains
   let renewed = false;
   if (expiresMs - nowMs < SESSION_TTL_MS / 2) {
     const nextExpiresAt = new Date(nowMs + SESSION_TTL_MS).toISOString();
-    db.prepare(`UPDATE sessions SET expires_at = ? WHERE id = ?`).run(nextExpiresAt, row.session_id);
+    await db.execute(`UPDATE sessions SET expires_at = ? WHERE id = ?`, [nextExpiresAt, row.session_id]);
     renewed = true;
   }
 
@@ -417,7 +406,7 @@ export type RequestSessionResolution =
       status: 'missing' | 'not_found' | 'expired' | 'inactive';
     };
 
-export function resolveSessionForRequest(req: Request): RequestSessionResolution {
+export async function resolveSessionForRequest(req: RouterRequest): Promise<RequestSessionResolution> {
   const candidates = extractCandidateTokens(req);
   if (candidates.length === 0) {
     return { status: 'missing' };
@@ -425,7 +414,7 @@ export function resolveSessionForRequest(req: Request): RequestSessionResolution
 
   let failureStatus: 'not_found' | 'expired' | 'inactive' = 'not_found';
   for (const candidate of candidates) {
-    const validation = validateSessionToken(candidate.token);
+    const validation = await validateSessionToken(candidate.token);
     if (validation.status === 'valid') {
       return {
         status: 'valid',
@@ -446,36 +435,30 @@ export function resolveSessionForRequest(req: Request): RequestSessionResolution
   return { status: failureStatus };
 }
 
-export function verifyCsrf(req: Request, res: Response, next: NextFunction): void {
+export async function verifyCsrf(req: RouterRequest, res: RouterResponse, next: RouteNext): Promise<void> {
   const method = req.method.toUpperCase();
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
-    next();
+    await next();
     return;
   }
-  // Requests using explicit Authorization Bearer token are immune to cookie CSRF
   if (typeof req.headers.authorization === 'string' && req.headers.authorization.startsWith('Bearer ')) {
-    next();
+    await next();
     return;
   }
   const customHeader = req.headers['x-requested-with'];
   if (customHeader === 'BuddyElderAI') {
-    next();
+    await next();
     return;
   }
   const origin = req.headers.origin;
   const rawForwardedHost = req.headers['x-forwarded-host'];
-  const forwardedHost =
-    typeof rawForwardedHost === 'string'
-      ? rawForwardedHost.split(',')[0]?.trim()
-      : Array.isArray(rawForwardedHost)
-      ? rawForwardedHost[0]?.split(',')[0]?.trim()
-      : undefined;
-  const host = forwardedHost || req.headers.host;
+  const forwardedHost = typeof rawForwardedHost === 'string' ? rawForwardedHost.split(',')[0]?.trim() : undefined;
+  const host = forwardedHost || req.headers.host || req.url.host;
   if (origin && host) {
     try {
       const parsed = new URL(origin);
       if (parsed.host === host) {
-        next();
+        await next();
         return;
       }
     } catch {
@@ -485,10 +468,10 @@ export function verifyCsrf(req: Request, res: Response, next: NextFunction): voi
   res.status(403).json({ error: 'Invalid request origin or missing security header.' });
 }
 
-export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+export async function requireAuth(req: AuthenticatedRequest, res: RouterResponse, next: RouteNext): Promise<void> {
   let resolution: RequestSessionResolution;
   try {
-    resolution = resolveSessionForRequest(req);
+    resolution = await resolveSessionForRequest(req);
   } catch (err) {
     console.error('[Buddy Auth DB Error]', {
       endpoint: req.path,
@@ -545,11 +528,11 @@ export function requireAuth(req: AuthenticatedRequest, res: Response, next: Next
 
   req.user = resolution.user;
   req.sessionTokenHash = resolution.tokenHash;
-  next();
+  await next();
 }
 
 export function requireRole(...roles: UserRole[]) {
-  return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
+  return async (req: AuthenticatedRequest, res: RouterResponse, next: RouteNext): Promise<void> => {
     if (!req.user) {
       res.status(401).json({ error: 'Authentication required.' });
       return;
@@ -558,20 +541,20 @@ export function requireRole(...roles: UserRole[]) {
       res.status(403).json({ error: 'You do not have permission to access this resource.' });
       return;
     }
-    next();
+    await next();
   };
 }
 
-export function ensureDefaultSettings(userId: string): UserSettings {
+export async function ensureDefaultSettings(userId: string): Promise<UserSettings> {
   const db = getDb();
-  const existing = db.prepare(`SELECT * FROM user_settings WHERE user_id = ?`).get(userId) as
-    | (Omit<UserSettings, 'reduced_motion' | 'voice_enabled' | 'notifications_enabled' | 'onboarding_completed'> & {
-        reduced_motion: number;
-        voice_enabled: number;
-        notifications_enabled: number;
-        onboarding_completed: number;
-      })
-    | undefined;
+  const existing = await db.queryOne<
+    Omit<UserSettings, 'reduced_motion' | 'voice_enabled' | 'notifications_enabled' | 'onboarding_completed'> & {
+      reduced_motion: number;
+      voice_enabled: number;
+      notifications_enabled: number;
+      onboarding_completed: number;
+    }
+  >(`SELECT * FROM user_settings WHERE user_id = ?`, [userId]);
 
   if (existing) {
     return {
@@ -584,13 +567,14 @@ export function ensureDefaultSettings(userId: string): UserSettings {
   }
 
   const now = new Date().toISOString();
-  db.prepare(
+  await db.execute(
     `INSERT INTO user_settings (
       user_id, text_size, contrast_mode, theme, reduced_motion,
       voice_enabled, voice_speed, voice_name, notifications_enabled,
       onboarding_completed, updated_at
-    ) VALUES (?, 'normal', 'standard', 'light', 0, 1, 'normal', NULL, 1, 0, ?)`
-  ).run(userId, now);
+    ) VALUES (?, 'normal', 'standard', 'light', 0, 1, 'normal', NULL, 1, 0, ?)`,
+    [userId, now]
+  );
 
   return {
     user_id: userId,
@@ -607,19 +591,19 @@ export function ensureDefaultSettings(userId: string): UserSettings {
   };
 }
 
-export function hasAdminConfigured(): {
+export async function hasAdminConfigured(): Promise<{
   hasEnvPasscode: boolean;
   hasClaimedPasscode: boolean;
   hasAdminUser: boolean;
-} {
+}> {
   const db = getDb();
   const hasEnvPasscode = Boolean(getAdminPasscode());
-  const claimedRow = db.prepare(`SELECT value FROM system_config WHERE key = 'admin_passcode_hash'`).get() as
-    | { value: string }
-    | undefined;
-  const adminUserRow = db.prepare(`SELECT id FROM users WHERE role = 'admin' LIMIT 1`).get() as
-    | { id: string }
-    | undefined;
+  const claimedRow = await db.queryOne<{ value: string }>(
+    `SELECT value FROM system_config WHERE key = 'admin_passcode_hash'`
+  );
+  const adminUserRow = await db.queryOne<{ id: string }>(
+    `SELECT id FROM users WHERE role = 'admin' LIMIT 1`
+  );
   return {
     hasEnvPasscode,
     hasClaimedPasscode: Boolean(claimedRow?.value),
@@ -627,7 +611,7 @@ export function hasAdminConfigured(): {
   };
 }
 
-export function verifyAdminPasscode(passcode: string): boolean {
+export async function verifyAdminPasscode(passcode: string): Promise<boolean> {
   const envPass = getAdminPasscode();
   if (envPass) {
     const a = Buffer.from(passcode);
@@ -636,9 +620,9 @@ export function verifyAdminPasscode(passcode: string): boolean {
     return crypto.timingSafeEqual(a, b);
   }
   const db = getDb();
-  const claimedRow = db.prepare(`SELECT value FROM system_config WHERE key = 'admin_passcode_hash'`).get() as
-    | { value: string }
-    | undefined;
+  const claimedRow = await db.queryOne<{ value: string }>(
+    `SELECT value FROM system_config WHERE key = 'admin_passcode_hash'`
+  );
   if (!claimedRow?.value) return false;
   return verifyPassword(passcode, claimedRow.value);
 }

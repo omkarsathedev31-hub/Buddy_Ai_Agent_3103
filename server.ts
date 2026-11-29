@@ -1,64 +1,121 @@
-import './server/env.ts';
-import { getGeminiKeyInfo, isJwtSecretConfiguredInEnv, validateGeminiStartupConfig } from './server/env.ts';
-import express from 'express';
+import './server/env-file.ts';
+import './server/sqlite-db.ts';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { warmUpGeminiModelDiscovery } from './server/ai.ts';
-import { createApp } from './server/app.ts';
-import { closeDb, getDatabaseStatus, getDbPath } from './server/db.ts';
+import { getAiStatus, warmUpGeminiModelDiscovery } from './server/ai.ts';
+import { createApiRouter, getMessagingConfigStatus } from './server/app.ts';
+import { getDatabaseStatus, getDb } from './server/db.ts';
+import { getGeminiKeyInfo, isJwtSecretConfiguredInEnv, validateGeminiStartupConfig } from './server/env.ts';
+import { createApp, createNodeRequestListener } from './server/node-app.ts';
+import { closeDb, getDbPath } from './server/sqlite-db.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.txt': 'text/plain; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+};
+
+function isApiPath(reqUrl: string | undefined): boolean {
+  const pathname = (reqUrl || '/').split('?')[0];
+  return pathname === '/api' || pathname.startsWith('/api/');
+}
+
+function serveStaticDist(distDir: string, req: http.IncomingMessage, res: http.ServerResponse): void {
+  const rawPathname = (req.url || '/').split('?')[0];
+  let decodedPath = '/';
+  try {
+    decodedPath = decodeURIComponent(rawPathname);
+  } catch {
+    res.statusCode = 400;
+    res.end('Bad Request');
+    return;
+  }
+
+  const normalizedRel = path.posix.normalize(decodedPath).replace(/^\/+/, '');
+  const candidate = path.resolve(distDir, normalizedRel);
+  const insideDist = candidate === distDir || candidate.startsWith(distDir + path.sep);
+
+  if (insideDist && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+    const ext = path.extname(candidate).toLowerCase();
+    res.statusCode = 200;
+    res.setHeader('Content-Type', MIME_TYPES[ext] || 'application/octet-stream');
+    fs.createReadStream(candidate).pipe(res);
+    return;
+  }
+
+  const indexFile = path.join(distDir, 'index.html');
+  if (fs.existsSync(indexFile)) {
+    res.statusCode = 200;
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    fs.createReadStream(indexFile).pipe(res);
+    return;
+  }
+
+  res.statusCode = 404;
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.end('Build output not found. Run npm run build first.');
+}
+
 async function startServer() {
-  const app = createApp();
   const PORT = Number(process.env.PORT) || 3000;
   const isProd = process.env.NODE_ENV === 'production';
 
-  const apiFallback404: express.RequestHandler = (_req, res) => {
-    res.status(404).json({
-      success: false,
-      code: 'NOT_FOUND',
-      error: 'API endpoint not found.',
-    });
-  };
-
-  if (!isProd) {
-    app.use('/api', apiFallback404);
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(__dirname, 'dist');
-    app.use('/api', apiFallback404);
-    app.use(express.static(distDir));
-    app.get('*', (req, res) => {
-      if (req.path === '/api' || req.path.startsWith('/api/')) {
-        res.status(404).json({
-          success: false,
-          code: 'NOT_FOUND',
-          error: 'API endpoint not found.',
-        });
-        return;
-      }
-      const indexFile = path.join(distDir, 'index.html');
-      if (fs.existsSync(indexFile)) {
-        res.sendFile(indexFile);
-      } else {
-        res.status(404).send('Build output not found. Run npm run build first.');
-      }
-    });
+  let dbReady = true;
+  try {
+    getDb();
+  } catch (err) {
+    dbReady = false;
+    console.error(
+      '[Buddy Elder AI Startup DB Init Error]',
+      err instanceof Error ? err.message : String(err)
+    );
   }
 
-  const httpServer = app.listen(PORT, '0.0.0.0', () => {
-    const dbMeta = app.locals.buddyMeta as
-      | { dbMode?: string; dbReady?: boolean; aiConfigured?: boolean; messagingConfigured?: boolean }
-      | undefined;
+  const apiRouter = createApiRouter();
+  const apiListener = createNodeRequestListener(apiRouter);
+  const vite = !isProd
+    ? await (await import('vite')).createServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      })
+    : null;
+  const distDir = path.resolve(__dirname, 'dist');
+
+  const httpServer = http.createServer((req, res) => {
+    if (isApiPath(req.url)) {
+      apiListener(req, res);
+      return;
+    }
+
+    if (vite) {
+      vite.middlewares(req, res);
+      return;
+    }
+
+    serveStaticDist(distDir, req, res);
+  });
+
+  httpServer.listen(PORT, '0.0.0.0', async () => {
     const dbStatus = getDatabaseStatus();
+    const aiStatus = getAiStatus();
+    const messagingStatus = await getMessagingConfigStatus().catch(() => ({ configured: false }));
     let resolvedDbPath = 'unconfigured';
     try {
       resolvedDbPath = getDbPath();
@@ -68,23 +125,26 @@ async function startServer() {
         err instanceof Error ? err.message : String(err)
       );
     }
+
     console.log(
       `Buddy Elder AI server running on http://0.0.0.0:${PORT} (${isProd ? 'production' : 'development'})`,
       {
-        ...(dbMeta ?? {}),
+        dbMode: dbStatus.mode,
+        dbReady,
+        aiConfigured: aiStatus.configured,
+        messagingConfigured: messagingStatus.configured,
         dbDurable: dbStatus.durable,
         dbPath: resolvedDbPath,
         aiKeySource: getGeminiKeyInfo().source,
       }
     );
+
     const keyInfo = getGeminiKeyInfo();
     const aiStartup = validateGeminiStartupConfig();
     const jwtSecretConfigured = isJwtSecretConfiguredInEnv();
     console.log('AI Provider: Gemini');
     console.log(`AI Configuration: ${keyInfo.configured ? `Configured (${keyInfo.varName})` : 'NOT CONFIGURED'}`);
-    if (!aiStartup.configured) {
-      console.warn(`[Buddy AI Startup Validation] ${aiStartup.message}`);
-    } else if (!aiStartup.valid) {
+    if (!aiStartup.configured || !aiStartup.valid) {
       console.warn(`[Buddy AI Startup Validation] ${aiStartup.message}`);
     } else {
       console.log(`[Buddy AI Startup Validation] ${aiStartup.message}`);
@@ -102,7 +162,9 @@ async function startServer() {
     if (aiStartup.configured && aiStartup.valid) {
       void warmUpGeminiModelDiscovery().then((models) => {
         if (models.length > 0) {
-          console.log(`[Buddy AI Startup Discovery] Verified ${models.length} chat model(s); top: ${models.slice(0, 4).join(', ')}`);
+          console.log(
+            `[Buddy AI Startup Discovery] Verified ${models.length} chat model(s); top: ${models.slice(0, 4).join(', ')}`
+          );
         }
       });
     }
@@ -144,12 +206,8 @@ async function startServer() {
 
 export { createApp };
 
-const isVercel = process.env.VERCEL === '1' || process.env.VERCEL === 'true' || Boolean(process.env.VERCEL_ENV);
-
-if (!isVercel) {
-  startServer().catch((err) => {
-    console.error('Failed to start server:', err instanceof Error ? err.message : err);
-    closeDb();
-    process.exit(1);
-  });
-}
+startServer().catch((err) => {
+  console.error('Failed to start server:', err instanceof Error ? err.message : err);
+  closeDb();
+  process.exit(1);
+});

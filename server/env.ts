@@ -1,10 +1,15 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import dotenv from 'dotenv';
 
-let envLoaded = false;
+export type EnvValueSource = 'process' | '.env.local' | '.env' | 'cloudflare';
+
+export interface EnvLoadReport {
+  directory: string;
+  filesRead: string[];
+  overridden: string[];
+  conflicts: string[];
+  sources: Record<string, EnvValueSource>;
+}
 
 const PLACEHOLDER_VALUES = new Set([
   'MY_GOOGLE_GEMINI_API_KEY',
@@ -18,31 +23,70 @@ const PLACEHOLDER_VALUES = new Set([
   'change-me',
 ]);
 
-/**
- * Variables where a stale value inherited from the shell / OS must never silently beat the
- * value the developer just saved in .env.local / .env during local development.
- */
-const FILE_PREFERRED_KEYS = new Set([
-  'GEMINI_API_KEY',
-  'GOOGLE_GEMINI_API_KEY',
-  'GEMINI_MODEL',
-  'GEMINI_FALLBACK_MODEL',
-]);
+const envContextStore = new AsyncLocalStorage<Record<string, unknown>>();
 
-export type EnvValueSource = 'process' | '.env.local' | '.env';
+let lastEnvReport: EnvLoadReport = {
+  directory: '',
+  filesRead: [],
+  overridden: [],
+  conflicts: [],
+  sources: {},
+};
 
-export interface EnvLoadReport {
-  /** Folder the .env files were read from (the project root, or the launch folder as a fallback). */
-  directory: string;
-  filesRead: string[];
-  /** Variable NAMES (never values) where a .env file replaced a different inherited value. */
-  overridden: string[];
-  /** Variable NAMES (never values) where the inherited value won although a .env file differs. */
-  conflicts: string[];
-  sources: Record<string, EnvValueSource>;
+export function runWithRuntimeEnv<T>(env: Record<string, unknown>, fn: () => Promise<T>): Promise<T> {
+  return envContextStore.run(env, fn);
 }
 
-let lastEnvReport: EnvLoadReport = { directory: '', filesRead: [], overridden: [], conflicts: [], sources: {} };
+export function isWorkerRuntime(): boolean {
+  return envContextStore.getStore() !== undefined;
+}
+
+export function getRuntimeEnvVar(name: string): string | undefined {
+  const ctx = envContextStore.getStore();
+  if (ctx && name in ctx) {
+    const val = ctx[name];
+    if (typeof val === 'string') return val;
+  }
+  if (typeof process !== 'undefined' && process.env) {
+    return process.env[name];
+  }
+  return undefined;
+}
+
+export function getRuntimeEnvSnapshot(): Record<string, string | undefined> {
+  const merged: Record<string, string | undefined> = {};
+  if (typeof process !== 'undefined' && process.env) {
+    for (const [k, v] of Object.entries(process.env)) {
+      merged[k] = v;
+    }
+  }
+  const ctx = envContextStore.getStore();
+  if (ctx) {
+    for (const [k, v] of Object.entries(ctx)) {
+      if (typeof v === 'string') {
+        merged[k] = v;
+      }
+    }
+  }
+  return merged;
+}
+
+export function setEnvLoadReport(report: EnvLoadReport): void {
+  lastEnvReport = report;
+}
+
+export function getEnvLoadReport(): EnvLoadReport {
+  if (isWorkerRuntime()) {
+    return {
+      directory: 'cloudflare-worker',
+      filesRead: [],
+      overridden: [],
+      conflicts: [],
+      sources: {},
+    };
+  }
+  return lastEnvReport;
+}
 
 export function isPlaceholderValue(value: string | undefined | null): boolean {
   if (!value) return true;
@@ -51,147 +95,9 @@ export function isPlaceholderValue(value: string | undefined | null): boolean {
   return PLACEHOLDER_VALUES.has(trimmed);
 }
 
-function readEnvFile(file: string): { exists: boolean; values: Record<string, string> } {
-  try {
-    if (!fs.existsSync(file)) return { exists: false, values: {} };
-    // Windows editors often save UTF-8 with a BOM, which would corrupt the first variable name.
-    const text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
-    return { exists: true, values: dotenv.parse(text) };
-  } catch {
-    return { exists: false, values: {} };
-  }
-}
-
 /**
- * Whether .env files should win over values inherited from the shell/OS for GEMINI_* keys.
- * True for local development; false on hosts (Vercel, NODE_ENV=production) where the platform's
- * own environment is the source of truth.
- */
-export function shouldPreferEnvFiles(env: NodeJS.ProcessEnv = process.env): boolean {
-  const isProd = env.NODE_ENV === 'production';
-  const isVercel = env.VERCEL === '1' || env.VERCEL === 'true' || Boolean(env.VERCEL_ENV);
-  return !isProd && !isVercel;
-}
-
-/**
- * Pure, testable env-file merge. Precedence:
- *   - Every variable: .env.local > .env, and an inherited (shell/host) value wins for ordinary variables
- *     (so `PORT=4000 npm run dev` keeps working).
- *   - GOOGLE_GEMINI_API_KEY / GEMINI_MODEL in local development: the saved .env.local / .env value wins over a
- *     stale shell/OS value, because "I replaced my key but nothing changed" is almost always that.
- *   - Empty or placeholder inherited values never block a real file value.
- *   - A placeholder in .env.local (copied from .env.example) never masks a real value in .env.
- * Only variable names are ever reported, never values.
- */
-export function applyEnvFiles(opts: {
-  cwd: string;
-  env: NodeJS.ProcessEnv;
-  preferFiles: boolean;
-}): EnvLoadReport {
-  const { cwd, env, preferFiles } = opts;
-  const report: EnvLoadReport = { directory: cwd, filesRead: [], overridden: [], conflicts: [], sources: {} };
-
-  const local = readEnvFile(path.resolve(cwd, '.env.local'));
-  const base = readEnvFile(path.resolve(cwd, '.env'));
-  if (local.exists) report.filesRead.push('.env.local');
-  if (base.exists) report.filesRead.push('.env');
-
-  const merged = new Map<string, { value: string; source: EnvValueSource }>();
-  for (const [key, value] of Object.entries(base.values)) {
-    merged.set(key, { value, source: '.env' });
-  }
-  for (const [key, value] of Object.entries(local.values)) {
-    const existing = merged.get(key);
-    if (
-      FILE_PREFERRED_KEYS.has(key) &&
-      isPlaceholderValue(value) &&
-      existing &&
-      !isPlaceholderValue(existing.value)
-    ) {
-      continue;
-    }
-    merged.set(key, { value, source: '.env.local' });
-  }
-
-  for (const [key, { value, source }] of merged) {
-    const inherited = env[key];
-    const hasInherited = !isPlaceholderValue(inherited);
-    const managed = FILE_PREFERRED_KEYS.has(key);
-
-    if (!hasInherited) {
-      env[key] = value;
-      if (managed) report.sources[key] = source;
-      continue;
-    }
-
-    if (!managed) continue;
-
-    report.sources[key] = 'process';
-    if (inherited !== value && !isPlaceholderValue(value)) {
-      if (preferFiles) {
-        env[key] = value;
-        report.sources[key] = source;
-        report.overridden.push(key);
-      } else {
-        report.conflicts.push(key);
-      }
-    }
-  }
-
-  return report;
-}
-
-/**
- * Picks the folder to read .env files from. The project root (found relative to this source file) is preferred,
- * so the key is found no matter which folder the server was launched from (VS Code tasks, Windows shortcuts, etc.).
- * The launch folder is only used when the project root has no .env / .env.local.
- */
-export function resolveEnvDirectory(candidates: string[]): string {
-  for (const dir of candidates) {
-    if (fs.existsSync(path.join(dir, '.env')) || fs.existsSync(path.join(dir, '.env.local'))) return dir;
-  }
-  return candidates[0] ?? process.cwd();
-}
-
-function getProjectRoot(): string | null {
-  try {
-    return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-  } catch {
-    return null;
-  }
-}
-
-export function getEnvLoadReport(): EnvLoadReport {
-  return lastEnvReport;
-}
-
-export function loadServerEnv(): void {
-  if (envLoaded) return;
-  envLoaded = true;
-
-  const root = getProjectRoot();
-  lastEnvReport = applyEnvFiles({
-    cwd: resolveEnvDirectory(root ? [root, process.cwd()] : [process.cwd()]),
-    env: process.env,
-    preferFiles: shouldPreferEnvFiles(process.env),
-  });
-
-  for (const key of lastEnvReport.overridden) {
-    console.warn(
-      `[Buddy Env] ${key} from ${lastEnvReport.sources[key]} replaced a different value inherited from your shell/OS environment. ` +
-        `Remove the stale ${key} variable from your shell/OS to silence this notice.`
-    );
-  }
-  for (const key of lastEnvReport.conflicts) {
-    console.warn(
-      `[Buddy Env] ${key} is set in the host/process environment and differs from your .env file; the host value is being used.`
-    );
-  }
-}
-
-/**
- * Normalizes a pasted API key: removes zero-width characters/BOM, surrounding whitespace, wrapping quotes
- * (hosting dashboards often store them literally), and an accidentally pasted "GEMINI_API_KEY=" / "Bearer " prefix.
+ * Normalizes a pasted API key: removes zero-width characters/BOM, surrounding whitespace, wrapping quotes,
+ * and an accidentally pasted "GEMINI_API_KEY=" / "Bearer " prefix.
  */
 export function normalizeApiKey(raw: string | undefined | null): string {
   if (!raw) return '';
@@ -212,10 +118,9 @@ export function normalizeApiKey(raw: string | undefined | null): string {
 export type GeminiKeyVarName = 'GEMINI_API_KEY' | 'GOOGLE_GEMINI_API_KEY';
 
 function resolveGeminiKeyEntry(): { key: string; varName: GeminiKeyVarName } | null {
-  loadServerEnv();
   const candidates: Array<{ varName: GeminiKeyVarName; raw: string | undefined }> = [
-    { varName: 'GEMINI_API_KEY', raw: process.env.GEMINI_API_KEY },
-    { varName: 'GOOGLE_GEMINI_API_KEY', raw: process.env.GOOGLE_GEMINI_API_KEY },
+    { varName: 'GEMINI_API_KEY', raw: getRuntimeEnvVar('GEMINI_API_KEY') },
+    { varName: 'GOOGLE_GEMINI_API_KEY', raw: getRuntimeEnvVar('GOOGLE_GEMINI_API_KEY') },
   ];
   for (const candidate of candidates) {
     if (isPlaceholderValue(candidate.raw)) continue;
@@ -235,17 +140,12 @@ export interface GeminiKeyInfo {
   varName: GeminiKeyVarName | null;
   source: EnvValueSource | 'none';
   length: number;
-  /** Human-readable problem with the key's shape, or null. Never contains the key. */
   formatIssue: string | null;
-  /** True when the key matches a known Google key shape (AIza... or AQ....). Informational only. */
   looksLikeStandardKey: boolean;
-  /** One-way SHA-256 prefix so you can tell whether the key changed after a restart. Not reversible. */
   fingerprint: string | null;
 }
 
-/** Describes the configured Gemini key WITHOUT exposing it. */
 export function getGeminiKeyInfo(): GeminiKeyInfo {
-  loadServerEnv();
   const entry = resolveGeminiKeyEntry();
   if (!entry) {
     return {
@@ -269,10 +169,14 @@ export function getGeminiKeyInfo(): GeminiKeyInfo {
     formatIssue = `${varName} is unusually short; it may have been truncated when pasted.`;
   }
 
+  const source: EnvValueSource = isWorkerRuntime()
+    ? 'cloudflare'
+    : lastEnvReport.sources[varName] ?? 'process';
+
   return {
     configured: true,
     varName,
-    source: lastEnvReport.sources[varName] ?? 'process',
+    source,
     length: key.length,
     formatIssue,
     looksLikeStandardKey: /^(?:AIza[0-9A-Za-z_-]{35}|AQ\.[0-9A-Za-z_.-]{20,})$/.test(key),
@@ -289,7 +193,6 @@ export interface GeminiStartupValidation {
 }
 
 export function validateGeminiStartupConfig(): GeminiStartupValidation {
-  loadServerEnv();
   const info = getGeminiKeyInfo();
   const envReport = getEnvLoadReport();
   if (!info.configured) {
@@ -298,10 +201,11 @@ export function validateGeminiStartupConfig(): GeminiStartupValidation {
       valid: false,
       varName: null,
       source: 'none',
-      message:
-        `GEMINI_API_KEY was not found (or is still a placeholder) in process.env or .env files ` +
-        `(checked ${envReport.directory || process.cwd()}; files found: ${envReport.filesRead.join(', ') || 'none'}). ` +
-        `Set GEMINI_API_KEY in Railway/host environment variables or .env and restart the server.`,
+      message: isWorkerRuntime()
+        ? 'GEMINI_API_KEY is not configured in Cloudflare Worker secrets. Run "npx wrangler secret put GEMINI_API_KEY".'
+        : `GEMINI_API_KEY was not found (or is still a placeholder) in process.env or .env files ` +
+          `(checked ${envReport.directory || process.cwd()}; files found: ${envReport.filesRead.join(', ') || 'none'}). ` +
+          `Set GEMINI_API_KEY in Cloudflare Worker secrets or .env and restart the server.`,
     };
   }
   if (info.formatIssue) {
@@ -323,8 +227,7 @@ export function validateGeminiStartupConfig(): GeminiStartupValidation {
 }
 
 export function getAdminPasscode(): string | null {
-  loadServerEnv();
-  const raw = process.env.ADMIN_PASSCODE;
+  const raw = getRuntimeEnvVar('ADMIN_PASSCODE');
   if (isPlaceholderValue(raw)) return null;
   return raw!.trim();
 }
@@ -337,7 +240,6 @@ export function normalizePhoneWithCountryCode(
     return { valid: false, error: 'Phone number cannot be empty.' };
   }
 
-  // Strip common formatting punctuation while preserving leading +
   const collapsed = trimmed.replace(/[\s().-]+/g, '');
   if (!collapsed.startsWith('+')) {
     return {
@@ -358,8 +260,7 @@ export function normalizePhoneWithCountryCode(
 }
 
 export function getRawEnvMessagingNumber(): string | null {
-  loadServerEnv();
-  const raw = process.env.BUDDY_MESSAGING_NUMBER;
+  const raw = getRuntimeEnvVar('BUDDY_MESSAGING_NUMBER');
   if (isPlaceholderValue(raw)) return null;
   return raw!.trim();
 }
@@ -367,14 +268,12 @@ export function getRawEnvMessagingNumber(): string | null {
 let ephemeralFallbackJwtSecret: string | null = null;
 
 export function isJwtSecretConfiguredInEnv(): boolean {
-  loadServerEnv();
-  const raw = process.env.JWT_SECRET || process.env.AUTH_JWT_SECRET;
+  const raw = getRuntimeEnvVar('JWT_SECRET') || getRuntimeEnvVar('AUTH_JWT_SECRET');
   return Boolean(raw && !isPlaceholderValue(raw) && raw.trim().length >= 16);
 }
 
 export function getJwtSecret(): string {
-  loadServerEnv();
-  const raw = process.env.JWT_SECRET || process.env.AUTH_JWT_SECRET;
+  const raw = getRuntimeEnvVar('JWT_SECRET') || getRuntimeEnvVar('AUTH_JWT_SECRET');
   if (raw && !isPlaceholderValue(raw)) {
     return raw.trim();
   }
@@ -383,5 +282,3 @@ export function getJwtSecret(): string {
   }
   return ephemeralFallbackJwtSecret;
 }
-
-loadServerEnv();

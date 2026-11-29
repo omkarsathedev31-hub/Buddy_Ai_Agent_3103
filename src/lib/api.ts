@@ -68,9 +68,6 @@ export function setOnUnauthorizedHandler(handler: ((message: string) => void) | 
   onUnauthorizedHandler = handler;
 }
 
-export const DEFAULT_PRODUCTION_BACKEND_URL =
-  'https://buddyaiagent3103-production.up.railway.app';
-
 export interface BackendHealthResponse {
   ok: boolean;
   status: 'ok' | 'degraded';
@@ -86,9 +83,9 @@ function isLocalHostname(hostname: string): boolean {
   return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
 }
 
-export function isProjectVercelHostname(hostname: string): boolean {
+export function isCloudflarePagesHostname(hostname: string): boolean {
   const lower = hostname.trim().toLowerCase();
-  return /^buddy-ai-agent-(?:3103|31)(?:-[a-z0-9-]+)*\.vercel\.app$/.test(lower);
+  return lower === 'pages.dev' || lower.endsWith('.pages.dev');
 }
 
 export function isAiStudioPreviewHostname(hostname: string): boolean {
@@ -129,8 +126,12 @@ export function resolveApiBase(
   const rawStr = typeof raw === 'string' ? raw.trim().replace(/^["']+|["']+$/g, '').trim() : '';
 
   if (!rawStr || rawStr === 'undefined' || rawStr === 'null' || rawStr === '/' || /^\/api\/?$/i.test(rawStr)) {
-    if (currentLocation && isProjectVercelHostname(currentLocation.hostname)) {
-      return { baseUrl: DEFAULT_PRODUCTION_BACKEND_URL };
+    if (currentLocation && isCloudflarePagesHostname(currentLocation.hostname)) {
+      return {
+        baseUrl: '',
+        configError:
+          'VITE_API_BASE_URL is not configured for this Cloudflare Pages deployment. Set VITE_API_BASE_URL to your deployed Cloudflare Worker API URL (for example https://buddy-elder-ai-api.<subdomain>.workers.dev) and redeploy.',
+      };
     }
     return { baseUrl: '' };
   }
@@ -154,19 +155,10 @@ export function resolveApiBase(
     };
   }
 
-  // In local development on localhost/127.0.0.1, route to local Express (port 3000 / Vite proxy)
+  // In local development on localhost/127.0.0.1, route to the local Node + Vite server (port 3000)
   // rather than accidentally sending dev traffic to a remote production URL copied into .env.
   if (currentLocation && isLocalHostname(currentLocation.hostname) && isDev && !isLocalHostname(parsed.hostname)) {
     return { baseUrl: '' };
-  }
-
-  // Never allow private Railway internal domains in browser code
-  if (parsed.hostname.toLowerCase().endsWith('.railway.internal')) {
-    return {
-      baseUrl: '',
-      configError:
-        'VITE_API_BASE_URL cannot use a private .railway.internal domain in the browser. Configure your public Railway URL (for example https://buddyaiagent3103-production.up.railway.app).',
-    };
   }
 
   // Never allow a deployed production site on a public hostname to call localhost/127.0.0.1
@@ -174,7 +166,7 @@ export function resolveApiBase(
     return {
       baseUrl: '',
       configError:
-        'VITE_API_BASE_URL cannot point to localhost on a deployed website. Configure it to your live Railway backend URL.',
+        'VITE_API_BASE_URL cannot point to localhost on a deployed website. Configure it to your live Cloudflare Worker API URL.',
     };
   }
 
@@ -190,13 +182,17 @@ export function resolveApiBase(
     };
   }
 
-  // On Vercel project deployments, never loop API calls back onto the Vercel frontend itself
+  // On Cloudflare Pages static hosts, never loop API calls back onto the Pages origin itself
   if (
     currentLocation &&
-    isProjectVercelHostname(currentLocation.hostname) &&
-    parsed.hostname.toLowerCase().endsWith('.vercel.app')
+    isCloudflarePagesHostname(currentLocation.hostname) &&
+    parsed.origin.toLowerCase() === currentLocation.origin.toLowerCase()
   ) {
-    return { baseUrl: DEFAULT_PRODUCTION_BACKEND_URL };
+    return {
+      baseUrl: '',
+      configError:
+        'VITE_API_BASE_URL points to the Cloudflare Pages frontend itself. Configure it to your Cloudflare Worker API URL (for example https://buddy-elder-ai-api.<subdomain>.workers.dev).',
+    };
   }
 
   const cleanPath = parsed.pathname.replace(/\/+$/, '').replace(/(?:\/api)+$/i, '');
@@ -465,7 +461,7 @@ export async function apiRequest<T>(
   if (!parsedJson) {
     if (looksLikeHtml(rawText, contentType)) {
       throw new ApiError(
-        `The backend API returned an HTML page instead of JSON (HTTP ${res.status || 502} on ${normalizedPath}). Locally, run npm run dev (port 3000); if frontend and backend are hosted separately, set VITE_API_BASE_URL to your live Express server URL.`,
+        `The backend API returned an HTML page instead of JSON (HTTP ${res.status || 502} on ${normalizedPath}). Locally, run npm run dev (port 3000); on Cloudflare Pages, set VITE_API_BASE_URL to your live Cloudflare Worker API URL.`,
         res.status || 502,
         'INVALID_RESPONSE'
       );

@@ -12,7 +12,8 @@ delete process.env.GEMINI_API_KEY;
 delete process.env.GEMINI_MODEL;
 delete process.env.ADMIN_PASSCODE;
 
-const { applyEnvFiles, normalizeApiKey, getGeminiKeyInfo, resolveEnvDirectory, validateGeminiStartupConfig } = await import('../server/env.ts');
+const { normalizeApiKey, getGeminiKeyInfo, validateGeminiStartupConfig } = await import('../server/env.ts');
+const { applyEnvFiles, resolveEnvDirectory } = await import('../server/env-file.ts');
 const {
   FRIENDLY_AI_BUSY_MESSAGE,
   FRIENDLY_AI_QUOTA_MESSAGE,
@@ -25,8 +26,8 @@ const {
   supportsThinkingLevel,
 } = await import('../server/ai.ts');
 const { runGeminiDiagnostics } = await import('../server/ai-diagnostics.ts');
-const { createApp } = await import('../server/app.ts');
-const { resetDbForTests } = await import('../server/db.ts');
+const { createApp } = await import('../server/node-app.ts');
+const { resetDbForTests } = await import('../server/sqlite-db.ts');
 
 // ---------- Fake keys (never real) ----------
 const KEY_GOOD = 'AIzaGOODKEYGOODKEYGOODKEYGOODKEYGOOD1';
@@ -40,8 +41,8 @@ let missingModel = false;
 let failingModels: Record<string, { status: number; body: Record<string, unknown> }> = {};
 let transientFailCounts: Record<string, { remaining: number; status: number; body: Record<string, unknown> }> = {};
 let mockListedModels: Array<{ name: string; supportedActions?: string[] }> = [
-  { name: 'models/gemini-4-hydrogen', supportedActions: ['generateContent'] },
-  { name: 'models/gemini-3.1-flash-lite', supportedActions: ['generateContent'] },
+  { name: 'models/gemini-2.5-flash', supportedActions: ['generateContent'] },
+  { name: 'models/gemini-2.5-flash-lite', supportedActions: ['generateContent'] },
 ];
 let modelCalls: string[] = [];
 const mock = http.createServer((req, res) => {
@@ -129,7 +130,7 @@ function handle(req: http.IncomingMessage, res: http.ServerResponse, bodyText: s
     if (missingModel) {
       return send(404, { error: { code: 404, message: 'models/x is not found for API version v1beta', status: 'NOT_FOUND' } });
     }
-    return send(200, { name: `models/${matchedModel || 'gemini-3.1-flash-lite'}`, supportedActions: ['generateContent'] });
+    return send(200, { name: `models/${matchedModel || 'gemini-2.5-flash'}`, supportedActions: ['generateContent'] });
   }
   if (req.method === 'GET' && url.split('?')[0].endsWith('/models')) {
     return send(200, {
@@ -488,7 +489,7 @@ test('model fallback switches to GEMINI_FALLBACK_MODEL on quota/503/404 without 
     // 1. Primary quota exceeded -> automatically switches once to fallback and succeeds
     modelCalls = [];
     failingModels = {
-      'gemini-3.1-flash-lite': {
+      'gemini-2.5-flash': {
         status: 429,
         body: {
           error: {
@@ -505,16 +506,16 @@ test('model fallback switches to GEMINI_FALLBACK_MODEL on quota/503/404 without 
       language: 'en',
       userName: 'Meera',
     });
-    assert.equal(resQuotaFallback.model, 'gemini-4-hydrogen');
+    assert.equal(resQuotaFallback.model, 'gemini-2.5-flash-lite');
     assert.equal(resQuotaFallback.fallbackUsed, true);
-    assert.deepEqual(resQuotaFallback.attemptedModels, ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
-    assert.deepEqual(modelCalls, ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
+    assert.deepEqual(resQuotaFallback.attemptedModels, ['gemini-2.5-flash', 'gemini-2.5-flash-lite']);
+    assert.deepEqual(modelCalls, ['gemini-2.5-flash', 'gemini-2.5-flash-lite']);
     assert.match(resQuotaFallback.reply, /How do I connect Bluetooth\?/);
 
     // 2. Primary 503 temporary service unavailable -> switches ONCE immediately with zero duplicate AI calls
     modelCalls = [];
     failingModels = {
-      'gemini-3.1-flash-lite': {
+      'gemini-2.5-flash': {
         status: 503,
         body: { error: { code: 503, message: 'Service temporarily overloaded', status: 'UNAVAILABLE' } },
       },
@@ -525,9 +526,9 @@ test('model fallback switches to GEMINI_FALLBACK_MODEL on quota/503/404 without 
       language: 'en',
       userName: 'Meera',
     });
-    assert.equal(res503Fallback.model, 'gemini-4-hydrogen');
+    assert.equal(res503Fallback.model, 'gemini-2.5-flash-lite');
     assert.equal(res503Fallback.fallbackUsed, true);
-    assert.deepEqual(modelCalls, ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
+    assert.deepEqual(modelCalls, ['gemini-2.5-flash', 'gemini-2.5-flash-lite']);
 
     // 3. Permanent invalid-key error -> NEVER tries fallback model
     modelCalls = [];
@@ -543,7 +544,7 @@ test('model fallback switches to GEMINI_FALLBACK_MODEL on quota/503/404 without 
         }),
       (err: any) => err.code === 'AI_AUTH_ERROR' && err.fallbackAttempted === false
     );
-    assert.deepEqual(modelCalls, ['gemini-3.1-flash-lite']);
+    assert.deepEqual(modelCalls, ['gemini-2.5-flash']);
 
     // 4. End-to-end chat route: when BOTH primary and fallback hit daily quota,
     // user question is STILL saved in SQLite, friendly elderly message is returned, and retries do not duplicate messages
@@ -565,11 +566,11 @@ test('model fallback switches to GEMINI_FALLBACK_MODEL on quota/503/404 without 
     const convId = conv.data.conversation.id as string;
 
     failingModels = {
-      'gemini-3.1-flash-lite': {
+      'gemini-2.5-flash': {
         status: 429,
         body: { error: { code: 429, message: 'Daily quota limit: 0', status: 'RESOURCE_EXHAUSTED' } },
       },
-      'gemini-4-hydrogen': {
+      'gemini-2.5-flash-lite': {
         status: 429,
         body: { error: { code: 429, message: 'Daily quota limit: 0', status: 'RESOURCE_EXHAUSTED' } },
       },
@@ -585,7 +586,7 @@ test('model fallback switches to GEMINI_FALLBACK_MODEL on quota/503/404 without 
     assert.equal(failBoth.data.conversationStatus, 'failed');
     assert.equal(failBoth.data.userMessageSaved, true);
     assert.equal(failBoth.data.userMessage?.content, 'How do I turn on flashlight?');
-    assert.deepEqual(failBoth.data.attemptedModels, ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
+    assert.deepEqual(failBoth.data.attemptedModels, ['gemini-2.5-flash', 'gemini-2.5-flash-lite']);
     assert.equal(failBoth.data.error?.message, FRIENDLY_AI_QUOTA_MESSAGE);
 
     // Verify user question and conversation failed status persisted in DB immediately despite 429 failure
@@ -598,7 +599,7 @@ test('model fallback switches to GEMINI_FALLBACK_MODEL on quota/503/404 without 
 
     // Retry when fallback recovers -> does NOT duplicate user message, appends assistant reply, and clears failure status
     failingModels = {
-      'gemini-3.1-flash-lite': {
+      'gemini-2.5-flash': {
         status: 429,
         body: { error: { code: 429, message: 'Daily quota limit: 0', status: 'RESOURCE_EXHAUSTED' } },
       },
@@ -609,7 +610,7 @@ test('model fallback switches to GEMINI_FALLBACK_MODEL on quota/503/404 without 
       body: { message: 'How do I turn on flashlight?', language: 'en' },
     });
     assert.equal(retryRecover.status, 200, retryRecover.raw);
-    assert.equal(retryRecover.data.model, 'gemini-4-hydrogen');
+    assert.equal(retryRecover.data.model, 'gemini-2.5-flash-lite');
     assert.equal(retryRecover.data.fallbackUsed, true);
     assert.equal(retryRecover.data.conversationStatus, 'responded');
 
@@ -650,7 +651,7 @@ test('verified model discovery filters deprecated/non-text models and transient 
     { name: 'models/gemini-2.5-flash', supportedActions: ['generateContent'] },
     { name: 'models/gemini-3.1-flash-lite', supportedActions: ['generateContent'] },
   ]);
-  assert.deepEqual(ranked, ['gemini-3.1-flash-lite', 'gemini-4-hydrogen', 'gemini-2.5-flash']);
+  assert.deepEqual(ranked, ['gemini-2.5-flash', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
 
   // 2. Retry delay respects max retry limit (no infinite loops)
   const transient503Err = Object.assign(
@@ -667,21 +668,21 @@ test('verified model discovery filters deprecated/non-text models and transient 
 
   try {
     // 3. When primary + configured fallback both hit 503 UNAVAILABLE, verified model discovery
-    // routes cleanly to an available listed model (gemini-2.5-flash)
+    // routes cleanly to an available listed model (gemini-3-flash-preview)
     clearModelDiscoveryCacheForTests();
     modelCalls = [];
     mockListedModels = [
       { name: 'models/gemini-1.5-flash', supportedActions: ['generateContent'] },
-      { name: 'models/gemini-3.1-flash-lite', supportedActions: ['generateContent'] },
-      { name: 'models/gemini-4-hydrogen', supportedActions: ['generateContent'] },
       { name: 'models/gemini-2.5-flash', supportedActions: ['generateContent'] },
+      { name: 'models/gemini-2.5-flash-lite', supportedActions: ['generateContent'] },
+      { name: 'models/gemini-3-flash-preview', supportedActions: ['generateContent'] },
     ];
     failingModels = {
-      'gemini-3.1-flash-lite': {
+      'gemini-2.5-flash': {
         status: 503,
         body: { error: { code: 503, message: 'High demand', status: 'UNAVAILABLE' } },
       },
-      'gemini-4-hydrogen': {
+      'gemini-2.5-flash-lite': {
         status: 503,
         body: { error: { code: 503, message: 'High demand', status: 'UNAVAILABLE' } },
       },
@@ -693,12 +694,12 @@ test('verified model discovery filters deprecated/non-text models and transient 
       language: 'en',
       userName: 'Asha',
     });
-    assert.equal(recoveredViaDiscovery.model, 'gemini-2.5-flash');
+    assert.equal(recoveredViaDiscovery.model, 'gemini-3-flash-preview');
     assert.equal(recoveredViaDiscovery.fallbackUsed, true);
     assert.deepEqual(recoveredViaDiscovery.attemptedModels, [
-      'gemini-3.1-flash-lite',
-      'gemini-4-hydrogen',
       'gemini-2.5-flash',
+      'gemini-2.5-flash-lite',
+      'gemini-3-flash-preview',
     ]);
 
     // 4. When all candidates transiently return 503 once, bounded exponential backoff + jitter
@@ -707,16 +708,16 @@ test('verified model discovery filters deprecated/non-text models and transient 
     failingModels = {};
     modelCalls = [];
     mockListedModels = [
-      { name: 'models/gemini-3.1-flash-lite', supportedActions: ['generateContent'] },
-      { name: 'models/gemini-4-hydrogen', supportedActions: ['generateContent'] },
+      { name: 'models/gemini-2.5-flash', supportedActions: ['generateContent'] },
+      { name: 'models/gemini-2.5-flash-lite', supportedActions: ['generateContent'] },
     ];
     transientFailCounts = {
-      'gemini-3.1-flash-lite': {
+      'gemini-2.5-flash': {
         remaining: 1,
         status: 503,
         body: { error: { code: 503, message: 'Temporary overload', status: 'UNAVAILABLE' } },
       },
-      'gemini-4-hydrogen': {
+      'gemini-2.5-flash-lite': {
         remaining: 1,
         status: 503,
         body: { error: { code: 503, message: 'Temporary overload', status: 'UNAVAILABLE' } },
@@ -736,8 +737,8 @@ test('verified model discovery filters deprecated/non-text models and transient 
     failingModels = {};
     transientFailCounts = {};
     mockListedModels = [
-      { name: 'models/gemini-4-hydrogen', supportedActions: ['generateContent'] },
-      { name: 'models/gemini-3.1-flash-lite', supportedActions: ['generateContent'] },
+      { name: 'models/gemini-2.5-flash', supportedActions: ['generateContent'] },
+      { name: 'models/gemini-2.5-flash-lite', supportedActions: ['generateContent'] },
     ];
     modelCalls = [];
     clearModelDiscoveryCacheForTests();
@@ -752,26 +753,26 @@ test('non-existent or deprecated model overrides (e.g. gemini-3.5-flash, gemini-
     await import('../server/ai.ts');
 
   process.env.GOOGLE_GEMINI_API_KEY = KEY_GOOD;
-  process.env.GEMINI_MODEL = 'gemini-3.1-flash-lite';
+  process.env.GEMINI_MODEL = 'gemini-2.5-flash';
   process.env.GEMINI_FALLBACK_MODEL = 'gemini-3.5-flash';
 
   try {
-    assert.equal(normalizeFallbackGeminiModel('gemini-3.5-flash', 'gemini-3.1-flash-lite').invalidOverride, true);
-    assert.equal(normalizeFallbackGeminiModel('gemini-3.5-flash', 'gemini-3.1-flash-lite').model, 'gemini-4-hydrogen');
+    assert.equal(normalizeFallbackGeminiModel('gemini-3.5-flash', 'gemini-2.5-flash').invalidOverride, true);
+    assert.equal(normalizeFallbackGeminiModel('gemini-3.5-flash', 'gemini-2.5-flash').model, 'gemini-2.5-flash-lite');
     assert.equal(normalizeGeminiModelName('gemini-3.8-flash').invalidOverride, true);
-    assert.equal(normalizeGeminiModelName('gemini-3.8-flash').model, 'gemini-3.1-flash-lite');
+    assert.equal(normalizeGeminiModelName('gemini-3.8-flash').model, 'gemini-2.5-flash');
     assert.equal(normalizeGeminiModelName('gemini-2.0-flash').invalidOverride, true);
-    assert.equal(normalizeGeminiModelName('gemini-1.5-flash').model, 'gemini-3.1-flash-lite');
+    assert.equal(normalizeGeminiModelName('gemini-1.5-flash').model, 'gemini-2.5-flash');
 
     const status = getAiStatus();
-    assert.equal(status.model, 'gemini-3.1-flash-lite');
-    assert.equal(status.fallbackModel, 'gemini-4-hydrogen');
+    assert.equal(status.model, 'gemini-2.5-flash');
+    assert.equal(status.fallbackModel, 'gemini-2.5-flash-lite');
     assert.ok(status.fallbackModelWarning);
-    assert.deepEqual(getCandidateGeminiModels(), ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
+    assert.deepEqual(getCandidateGeminiModels(), ['gemini-2.5-flash', 'gemini-2.5-flash-lite']);
 
     modelCalls = [];
     failingModels = {
-      'gemini-3.1-flash-lite': {
+      'gemini-2.5-flash': {
         status: 503,
         body: { error: { code: 503, message: 'High demand', status: 'UNAVAILABLE' } },
       },
@@ -782,9 +783,9 @@ test('non-existent or deprecated model overrides (e.g. gemini-3.5-flash, gemini-
       language: 'en',
       userName: 'Meera',
     });
-    assert.equal(recovered.model, 'gemini-4-hydrogen');
+    assert.equal(recovered.model, 'gemini-2.5-flash-lite');
     assert.equal(recovered.fallbackUsed, true);
-    assert.deepEqual(modelCalls, ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
+    assert.deepEqual(modelCalls, ['gemini-2.5-flash', 'gemini-2.5-flash-lite']);
     assert.equal(modelCalls.includes('gemini-3.5-flash'), false);
   } finally {
     failingModels = {};
@@ -802,7 +803,7 @@ test('caches 404 NOT_FOUND models, promotes verified working discovered model, a
   process.env.GEMINI_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
 
   try {
-    // 1. First request encounters 503 on primary, 404 NOT_FOUND on unverified fallback & speculative 4-hydrogen,
+    // 1. First request encounters 503 on primary, 404 NOT_FOUND on unverified fallback,
     //    discovers gemini-3-flash-preview, and succeeds.
     clearModelDiscoveryCacheForTests();
     modelCalls = [];
@@ -819,9 +820,9 @@ test('caches 404 NOT_FOUND models, promotes verified working discovered model, a
         status: 404,
         body: { error: { code: 404, message: 'models/gemini-3.1-flash-lite is not found', status: 'NOT_FOUND' } },
       },
-      'gemini-4-hydrogen': {
+      'gemini-2.5-flash-lite': {
         status: 404,
-        body: { error: { code: 404, message: 'models/gemini-4-hydrogen is not found', status: 'NOT_FOUND' } },
+        body: { error: { code: 404, message: 'models/gemini-2.5-flash-lite is not found', status: 'NOT_FOUND' } },
       },
     };
 
@@ -855,18 +856,18 @@ test('caches 404 NOT_FOUND models, promotes verified working discovered model, a
     delete process.env.GEMINI_MODEL;
     delete process.env.GEMINI_FALLBACK_MODEL;
     mockListedModels = [
-      { name: 'models/gemini-4-hydrogen', supportedActions: ['generateContent'] },
-      { name: 'models/gemini-3.1-flash-lite', supportedActions: ['generateContent'] },
+      { name: 'models/gemini-2.5-flash-lite', supportedActions: ['generateContent'] },
+      { name: 'models/gemini-2.5-flash', supportedActions: ['generateContent'] },
     ];
     modelCalls = [];
     failingModels = {};
     transientFailCounts = {
-      'gemini-3.1-flash-lite': {
+      'gemini-2.5-flash': {
         remaining: 2,
         status: 503,
         body: { error: { code: 503, message: 'Temporary overload', status: 'UNAVAILABLE' } },
       },
-      'gemini-4-hydrogen': {
+      'gemini-2.5-flash-lite': {
         remaining: 1,
         status: 503,
         body: { error: { code: 503, message: 'Temporary overload', status: 'UNAVAILABLE' } },
@@ -878,7 +879,7 @@ test('caches 404 NOT_FOUND models, promotes verified working discovered model, a
       language: 'en',
       userName: 'Meera',
     });
-    assert.equal(phase2Recovered.model, 'gemini-4-hydrogen');
+    assert.equal(phase2Recovered.model, 'gemini-2.5-flash-lite');
 
     // 4. Error prioritization: valid 503 model failure beats fallback 404 AI_MODEL_ERROR
     clearModelDiscoveryCacheForTests();
@@ -896,9 +897,9 @@ test('caches 404 NOT_FOUND models, promotes verified working discovered model, a
         status: 404,
         body: { error: { code: 404, message: 'models/gemini-3.1-flash-lite is not found', status: 'NOT_FOUND' } },
       },
-      'gemini-4-hydrogen': {
+      'gemini-2.5-flash-lite': {
         status: 404,
-        body: { error: { code: 404, message: 'models/gemini-4-hydrogen is not found', status: 'NOT_FOUND' } },
+        body: { error: { code: 404, message: 'models/gemini-2.5-flash-lite is not found', status: 'NOT_FOUND' } },
       },
     };
     await assert.rejects(
@@ -927,7 +928,7 @@ test('caches 404 NOT_FOUND models, promotes verified working discovered model, a
         status: 504,
         body: { error: { code: 504, message: 'Deadline exceeded', status: 'DEADLINE_EXCEEDED' } },
       },
-      'gemini-4-hydrogen': {
+      'gemini-2.5-flash-lite': {
         status: 504,
         body: { error: { code: 504, message: 'Deadline exceeded', status: 'DEADLINE_EXCEEDED' } },
       },
@@ -956,7 +957,7 @@ test('caches 404 NOT_FOUND models, promotes verified working discovered model, a
         status: 429,
         body: { error: { code: 429, message: 'Rate limit exceeded. Please retry in 12s', status: 'RESOURCE_EXHAUSTED' } },
       },
-      'gemini-4-hydrogen': {
+      'gemini-2.5-flash-lite': {
         status: 429,
         body: { error: { code: 429, message: 'Rate limit exceeded. Please retry in 12s', status: 'RESOURCE_EXHAUSTED' } },
       },
@@ -1031,8 +1032,8 @@ test('warmUpGeminiModelDiscovery pre-filters unverified static primary and fallb
   } finally {
     failingModels = {};
     mockListedModels = [
-      { name: 'models/gemini-4-hydrogen', supportedActions: ['generateContent'] },
-      { name: 'models/gemini-3.1-flash-lite', supportedActions: ['generateContent'] },
+      { name: 'models/gemini-2.5-flash', supportedActions: ['generateContent'] },
+      { name: 'models/gemini-2.5-flash-lite', supportedActions: ['generateContent'] },
     ];
     modelCalls = [];
     clearModelDiscoveryCacheForTests();

@@ -42,16 +42,18 @@ export function parsePermissions(jsonStr: string, fallbackLevel: SharingLevel = 
   }
 }
 
-export function getActiveCaregiverLink(caregiverId: string, seniorId: string): {
+export async function getActiveCaregiverLink(
+  caregiverId: string,
+  seniorId: string
+): Promise<{
   link: CaregiverLinkRow;
   permissions: GranularPermissions;
-} | null {
+} | null> {
   const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT * FROM caregiver_links WHERE caregiver_id = ? AND senior_id = ? AND status = 'active' LIMIT 1`
-    )
-    .get(caregiverId, seniorId) as CaregiverLinkRow | undefined;
+  const row = await db.queryOne<CaregiverLinkRow>(
+    `SELECT * FROM caregiver_links WHERE caregiver_id = ? AND senior_id = ? AND status = 'active' LIMIT 1`,
+    [caregiverId, seniorId]
+  );
 
   if (!row) return null;
   return {
@@ -60,42 +62,50 @@ export function getActiveCaregiverLink(caregiverId: string, seniorId: string): {
   };
 }
 
-export function recordPermissionHistory(
+export async function recordPermissionHistory(
   seniorId: string,
   actorId: string,
   linkId: string | null,
   action: string,
   details: Record<string, unknown>
-): void {
+): Promise<void> {
   const db = getDb();
-  db.prepare(
+  await db.execute(
     `INSERT INTO permission_history (id, senior_id, actor_id, link_id, action, details_json, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run(crypto.randomUUID(), seniorId, actorId, linkId, action, JSON.stringify(details), new Date().toISOString());
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    [crypto.randomUUID(), seniorId, actorId, linkId, action, JSON.stringify(details), new Date().toISOString()]
+  );
 }
 
-export function recordAuditLog(
+export async function recordAuditLog(
   userId: string | null,
   action: string,
   resource: string,
   details: Record<string, unknown>
-): void {
+): Promise<void> {
   const db = getDb();
-  db.prepare(
+  await db.execute(
     `INSERT INTO audit_logs (id, user_id, action, resource, details_json, created_at)
-     VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(crypto.randomUUID(), userId, action, resource, JSON.stringify(details), new Date().toISOString());
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    [crypto.randomUUID(), userId, action, resource, JSON.stringify(details), new Date().toISOString()]
+  );
 }
 
-export function createNotification(userId: string, type: string, title: string, body: string): void {
+export async function createNotification(
+  userId: string,
+  type: string,
+  title: string,
+  body: string
+): Promise<void> {
   const db = getDb();
-  db.prepare(
+  await db.execute(
     `INSERT INTO notifications (id, user_id, type, title, body, is_read, created_at)
-     VALUES (?, ?, ?, ?, ?, 0, ?)`
-  ).run(crypto.randomUUID(), userId, type, title, body, new Date().toISOString());
+     VALUES (?, ?, ?, ?, ?, 0, ?)`,
+    [crypto.randomUUID(), userId, type, title, body, new Date().toISOString()]
+  );
 }
 
-export function createAlertIfNotDuplicate(params: {
+export async function createAlertIfNotDuplicate(params: {
   seniorId: string;
   type: string;
   severity: 'critical' | 'warning' | 'informational';
@@ -104,14 +114,13 @@ export function createAlertIfNotDuplicate(params: {
   explanation: string;
   recommendedAction: string;
   dedupeKey?: string;
-}): { id: string; created: boolean } {
+}): Promise<{ id: string; created: boolean }> {
   const db = getDb();
   if (params.dedupeKey) {
-    const existing = db
-      .prepare(
-        `SELECT id FROM alerts WHERE senior_id = ? AND dedupe_key = ? AND status != 'resolved' LIMIT 1`
-      )
-      .get(params.seniorId, params.dedupeKey) as { id: string } | undefined;
+    const existing = await db.queryOne<{ id: string }>(
+      `SELECT id FROM alerts WHERE senior_id = ? AND dedupe_key = ? AND status != 'resolved' LIMIT 1`,
+      [params.seniorId, params.dedupeKey]
+    );
     if (existing) {
       return { id: existing.id, created: false };
     }
@@ -119,33 +128,34 @@ export function createAlertIfNotDuplicate(params: {
 
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
-  db.prepare(
+  await db.execute(
     `INSERT INTO alerts (
       id, senior_id, type, severity, title, description, explanation,
       recommended_action, dedupe_key, is_read, status, reviewed_by, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'open', NULL, ?, ?)`
-  ).run(
-    id,
-    params.seniorId,
-    params.type,
-    params.severity,
-    params.title,
-    params.description,
-    params.explanation,
-    params.recommendedAction,
-    params.dedupeKey ?? null,
-    now,
-    now
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'open', NULL, ?, ?)`,
+    [
+      id,
+      params.seniorId,
+      params.type,
+      params.severity,
+      params.title,
+      params.description,
+      params.explanation,
+      params.recommendedAction,
+      params.dedupeKey ?? null,
+      now,
+      now,
+    ]
   );
 
-  // Notify authorized caregivers according to their permissions
-  const links = db
-    .prepare(`SELECT caregiver_id, sharing_level, permissions_json FROM caregiver_links WHERE senior_id = ? AND status = 'active' AND caregiver_id IS NOT NULL`)
-    .all(params.seniorId) as Array<{
+  const links = await db.queryAll<{
     caregiver_id: string;
     sharing_level: SharingLevel;
     permissions_json: string;
-  }>;
+  }>(
+    `SELECT caregiver_id, sharing_level, permissions_json FROM caregiver_links WHERE senior_id = ? AND status = 'active' AND caregiver_id IS NOT NULL`,
+    [params.seniorId]
+  );
 
   for (const link of links) {
     const perms = parsePermissions(link.permissions_json, link.sharing_level);
@@ -153,7 +163,7 @@ export function createAlertIfNotDuplicate(params: {
       (params.type === 'scam_alert' && perms.scam_alerts) ||
       (params.type !== 'scam_alert' && perms.safety_alerts);
     if (allowed) {
-      createNotification(
+      await createNotification(
         link.caregiver_id,
         params.type,
         params.title,

@@ -1,10 +1,9 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type { RiskLevel, SupportedLanguage } from '../shared/types.ts';
-import { isVercelRuntime } from './db.ts';
-import { getGeminiApiKey, getGeminiKeyInfo } from './env.ts';
+import { getGeminiApiKey, getGeminiKeyInfo, getRuntimeEnvVar, isWorkerRuntime } from './env.ts';
 
-export const DEFAULT_GEMINI_MODEL = 'gemini-3.1-flash-lite';
-export const DEFAULT_GEMINI_FALLBACK_MODEL = 'gemini-4-hydrogen';
+export const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+export const DEFAULT_GEMINI_FALLBACK_MODEL = 'gemini-2.5-flash-lite';
 
 export const FRIENDLY_AI_BUSY_MESSAGE =
   'Buddy is temporarily unable to answer because the AI service is busy. Your question has been saved. Please try again shortly. You can still use Learn Tech, Is This Safe?, Daily Check-In, and Reminders.';
@@ -69,7 +68,7 @@ export function normalizeGeminiModelName(
 }
 
 export function getConfiguredGeminiModel(): string {
-  return normalizeGeminiModelName(process.env.GEMINI_MODEL, DEFAULT_GEMINI_MODEL).model;
+  return normalizeGeminiModelName(getRuntimeEnvVar('GEMINI_MODEL'), DEFAULT_GEMINI_MODEL).model;
 }
 
 export function normalizeFallbackGeminiModel(
@@ -104,26 +103,26 @@ export function normalizeFallbackGeminiModel(
 }
 
 export function getConfiguredFallbackGeminiModel(primaryModel = getConfiguredGeminiModel()): string | null {
-  return normalizeFallbackGeminiModel(process.env.GEMINI_FALLBACK_MODEL, primaryModel).model;
+  return normalizeFallbackGeminiModel(getRuntimeEnvVar('GEMINI_FALLBACK_MODEL'), primaryModel).model;
 }
 
 const MAX_TRANSIENT_RETRIES = 2;
 const MODEL_DISCOVERY_TTL_MS = 5 * 60 * 1000;
 const NOT_FOUND_MODEL_TTL_MS = 30 * 60 * 1000;
 const WORKING_MODEL_TTL_MS = 10 * 60 * 1000;
-const AI_ATTEMPT_TIMEOUT_MS = 12000;
-const AI_TOTAL_BUDGET_MS = 28000;
+const AI_ATTEMPT_TIMEOUT_MS = 10000;
+const AI_TOTAL_BUDGET_MS = 22000;
 
 const VERIFIED_MODEL_PRIORITY = [
-  'gemini-3.1-flash-lite',
-  'gemini-4-hydrogen',
   'gemini-2.5-flash',
   'gemini-2.5-flash-lite',
   'gemini-3-flash-preview',
   'gemini-3.1-flash-lite-preview',
+  'gemini-3.1-flash-lite',
   'gemini-flash-latest',
   'gemini-flash-lite-latest',
   'gemini-2.5-pro',
+  'gemini-4-hydrogen',
 ];
 
 const discoveredModelsCache = new Map<string, { models: string[]; expiresAt: number }>();
@@ -131,7 +130,7 @@ const notFoundModelsCache = new Map<string, number>();
 const lastWorkingModelCache = new Map<string, { model: string; expiresAt: number }>();
 
 function getAiCacheScope(): string {
-  return `${getGeminiKeyInfo().fingerprint ?? 'default'}:${process.env.GOOGLE_GEMINI_BASE_URL ?? ''}`;
+  return `${getGeminiKeyInfo().fingerprint ?? 'default'}:${getRuntimeEnvVar('GOOGLE_GEMINI_BASE_URL') ?? ''}`;
 }
 
 export function clearModelDiscoveryCacheForTests(): void {
@@ -405,9 +404,11 @@ export function getClient(): GoogleGenAI {
       'key_format_error'
     );
   }
+  const customBaseUrl = getRuntimeEnvVar('GOOGLE_GEMINI_BASE_URL')?.trim();
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
+      ...(customBaseUrl ? { baseUrl: customBaseUrl } : {}),
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -423,8 +424,8 @@ export function getAiStatus(): {
   fallbackModelWarning?: string;
   keyWarning?: string;
 } {
-  const normalized = normalizeGeminiModelName(process.env.GEMINI_MODEL, DEFAULT_GEMINI_MODEL);
-  const fallback = normalizeFallbackGeminiModel(process.env.GEMINI_FALLBACK_MODEL, normalized.model);
+  const normalized = normalizeGeminiModelName(getRuntimeEnvVar('GEMINI_MODEL'), DEFAULT_GEMINI_MODEL);
+  const fallback = normalizeFallbackGeminiModel(getRuntimeEnvVar('GEMINI_FALLBACK_MODEL'), normalized.model);
   const keyInfo = getGeminiKeyInfo();
   return {
     configured: Boolean(getGeminiApiKey()),
@@ -1530,7 +1531,7 @@ export async function analyzeScamContent(params: {
   const cacheScope = getAiCacheScope();
   const candidateModels = [...buildEffectiveCandidateModels(cacheScope)];
   const attemptedScamModels = new Set<string>();
-  const scamAiTimeoutMs = isVercelRuntime() ? 6000 : 10000;
+  const scamAiTimeoutMs = isWorkerRuntime() ? 8000 : 10000;
   let lastClassified: AiServiceError | null = null;
   let discoveredExpanded = false;
 

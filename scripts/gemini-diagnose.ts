@@ -1,4 +1,4 @@
-import '../server/env.ts';
+import '../server/env-file.ts';
 import { runGeminiDiagnostics } from '../server/ai-diagnostics.ts';
 
 /**

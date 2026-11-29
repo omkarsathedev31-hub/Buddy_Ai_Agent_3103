@@ -1,6 +1,3 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import {
   buildBuddyChatConfig,
   classifyGeminiError,
@@ -42,22 +39,10 @@ export interface GeminiDiagnosticReport {
     length: number;
     looksLikeStandardKey: boolean;
     formatIssue: string | null;
-    /** One-way hash prefix; only included when requested (CLI). Never the key. */
     fingerprint?: string | null;
   };
   env: { directory: string; filesRead: string[]; overridden: string[]; conflicts: string[] };
   steps: DiagnosticStep[];
-}
-
-function readSdkVersion(): string | null {
-  try {
-    const pkg = JSON.parse(
-      fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../node_modules/@google/genai/package.json'), 'utf8')
-    ) as { version?: string };
-    return pkg.version ?? null;
-  } catch {
-    return null;
-  }
 }
 
 function withTimeout<T>(fn: () => Promise<T>, ms = 20000): Promise<T> {
@@ -78,7 +63,7 @@ function withTimeout<T>(fn: () => Promise<T>, ms = 20000): Promise<T> {
  * Never returns or logs the API key.
  */
 export async function runGeminiDiagnostics(
-  options: { includeFingerprint?: boolean; probeModels?: boolean } = {}
+  options: { includeFingerprint?: boolean; probeModels?: boolean; sdkVersion?: string | null } = {}
 ): Promise<GeminiDiagnosticReport> {
   const model = getConfiguredGeminiModel();
   const fallbackModel = getConfiguredFallbackGeminiModel(model);
@@ -108,7 +93,7 @@ export async function runGeminiDiagnostics(
       ...(fallbackCategory ? { fallbackOk, fallbackCategory, fallbackMessage } : {}),
       availableModels,
       ...(modelProbes ? { modelProbes } : {}),
-      sdkVersion: readSdkVersion(),
+      sdkVersion: options.sdkVersion ?? '@google/genai',
       key: {
         configured: keyInfo.configured,
         varName: keyInfo.varName,
@@ -131,7 +116,6 @@ export async function runGeminiDiagnostics(
   const skip = (id: DiagnosticStep['id'], label: string, why: string) =>
     steps.push({ id, label, ok: false, category: 'skipped', message: `Skipped: ${why}` });
 
-  // Step 1: configuration
   if (!keyInfo.configured) {
     steps.push({
       id: 'config',
@@ -188,7 +172,6 @@ export async function runGeminiDiagnostics(
     }
   };
 
-  // Step 2: authentication only (lists models; independent of the configured model)
   const authOk = await runStep('auth', 'Authentication', 'Google accepted the key and the API is reachable.', async () => {
     const pager = await ai.models.list({ config: { pageSize: 100 } });
     const page = Array.isArray(pager.page) ? pager.page : [];
@@ -204,7 +187,6 @@ export async function runGeminiDiagnostics(
     return report();
   }
 
-  // Step 3: model exists and supports generateContent
   await runStep('model', 'Model availability', `Model "${model}" exists for this key.`, async () => {
     const info = await ai.models.get({ model });
     const actions = (info as { supportedActions?: string[] }).supportedActions;
@@ -213,7 +195,6 @@ export async function runGeminiDiagnostics(
     }
   });
 
-  // Step 4: minimal generation (quota, billing, per-model permission)
   const genOk = await runStep('generate', 'Minimal generation', 'A tiny test prompt was answered.', async () => {
     await ai.models.generateContent({
       model,
@@ -224,7 +205,6 @@ export async function runGeminiDiagnostics(
   if (!genOk) {
     skip('chat_request', 'Chat request shape', 'minimal generation failed');
   } else {
-    // Step 5: the exact request shape AI Buddy chat uses (thinking level + JSON schema)
     await runStep('chat_request', 'Chat request shape', 'The chat request settings are accepted by this model.', async () => {
       await ai.models.generateContent({
         model,
@@ -234,7 +214,6 @@ export async function runGeminiDiagnostics(
     });
   }
 
-  // Fallback model verification (when primary hit quota/error or to confirm backup readiness)
   if (fallbackModel) {
     try {
       await withTimeout(
@@ -262,8 +241,6 @@ export async function runGeminiDiagnostics(
       new Set([
         model,
         ...(fallbackModel ? [fallbackModel] : []),
-        'gemini-4-hydrogen',
-        'gemini-3.1-flash-lite',
         'gemini-2.5-flash',
         'gemini-2.5-flash-lite',
         'gemini-3.1-flash-lite-preview',

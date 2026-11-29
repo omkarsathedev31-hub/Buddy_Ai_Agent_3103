@@ -22,7 +22,7 @@ export default defineConfig(() => {
                 error: {
                   code: 'BACKEND_UNAVAILABLE',
                   message:
-                    'Express backend is not reachable on port 3000. Run "npm run dev" to start the integrated Express + Vite server.',
+                    'Buddy Elder AI backend server is not reachable on port 3000. Run "npm run dev" to start the integrated server.',
                 },
               })
             );
@@ -62,7 +62,7 @@ export default defineConfig(() => {
     },
     server: {
       allowedHosts: true as const,
-      // Proxy /api to Express on port 3000 when running Vite standalone
+      // Proxy /api to local Node backend on port 3000 when running Vite standalone
       proxy: apiProxyConfig,
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
