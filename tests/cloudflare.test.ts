@@ -143,6 +143,16 @@ async function startWranglerWorker(persistDir: string): Promise<{
 }
 
 test('Cloudflare D1 migration SQL is Wrangler-safe and applies cleanly to local D1', () => {
+  const wranglerConfigRaw = fs.readFileSync(path.resolve(process.cwd(), 'wrangler.jsonc'), 'utf8');
+  const wranglerConfig = JSON.parse(wranglerConfigRaw) as {
+    name: string;
+    d1_databases: Array<{ binding: string; database_name: string; database_id: string }>;
+  };
+  assert.equal(wranglerConfig.name, 'buddy-ai-agent-api');
+  assert.equal(wranglerConfig.d1_databases[0]?.binding, 'DB');
+  assert.equal(wranglerConfig.d1_databases[0]?.database_name, 'buddy-ai-agent-db');
+  assert.equal(wranglerConfig.d1_databases[0]?.database_id, '82e419cd-236a-41cd-a27e-2a7e9feeaddb');
+
   const migrationPath = path.resolve(process.cwd(), 'migrations', '0001_initial_schema.sql');
   const sql = fs.readFileSync(migrationPath, 'utf8');
 
@@ -155,11 +165,11 @@ test('Cloudflare D1 migration SQL is Wrangler-safe and applies cleanly to local 
   try {
     execFileSync(
       'npx',
-      ['wrangler', 'd1', 'migrations', 'apply', 'buddy-elder-ai-db', '--local', '--persist-to', stateDir],
+      ['wrangler', 'd1', 'migrations', 'apply', 'buddy-ai-agent-db', '--local', '--persist-to', stateDir],
       { cwd: process.cwd(), stdio: 'pipe' }
     );
     const counts = queryD1TableCounts({
-      databaseName: 'buddy-elder-ai-db',
+      databaseName: 'buddy-ai-agent-db',
       target: 'local',
       persistTo: stateDir,
     });
@@ -176,7 +186,7 @@ test('Live Cloudflare Worker (workerd) + D1 executes auth, session refresh, CORS
   try {
     execFileSync(
       'npx',
-      ['wrangler', 'd1', 'migrations', 'apply', 'buddy-elder-ai-db', '--local', '--persist-to', stateDir],
+      ['wrangler', 'd1', 'migrations', 'apply', 'buddy-ai-agent-db', '--local', '--persist-to', stateDir],
       { cwd: process.cwd(), stdio: 'pipe' }
     );
 
@@ -401,11 +411,11 @@ test('SQLite -> D1 migration script exports non-destructively, preserves row-cou
 
     execFileSync(
       'npx',
-      ['wrangler', 'd1', 'migrations', 'apply', 'buddy-elder-ai-db', '--local', '--persist-to', d1StateDir],
+      ['wrangler', 'd1', 'migrations', 'apply', 'buddy-ai-agent-db', '--local', '--persist-to', d1StateDir],
       { cwd: process.cwd(), stdio: 'pipe' }
     );
     applySqlFileToD1({
-      databaseName: 'buddy-elder-ai-db',
+      databaseName: 'buddy-ai-agent-db',
       sqlPath: exportSqlPath,
       target: 'local',
       persistTo: d1StateDir,
@@ -413,7 +423,7 @@ test('SQLite -> D1 migration script exports non-destructively, preserves row-cou
 
     const sourceCounts = collectSqliteTableCounts(sourceDbPath);
     const destCounts = queryD1TableCounts({
-      databaseName: 'buddy-elder-ai-db',
+      databaseName: 'buddy-ai-agent-db',
       target: 'local',
       persistTo: d1StateDir,
     });

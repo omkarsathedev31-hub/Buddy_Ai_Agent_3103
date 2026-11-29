@@ -324,7 +324,7 @@ Usage:
 Options:
   --source <path>       Source SQLite DB file (default: BUDDY_DB_PATH or ./data/buddy-elder.db)
   --out <path>          Output SQL dump path (default: ./data/d1-data-import.sql)
-  --db <name>           D1 database name from wrangler.jsonc (default: buddy-elder-ai-db)
+  --db <name>           D1 database name from wrangler.jsonc (default: buddy-ai-agent-db)
   --apply-local         Import generated SQL into local Wrangler D1 and verify row-count parity
   --apply-remote        Import generated SQL into remote Cloudflare D1 and verify row-count parity
   --verify-only         Skip export/import and verify source SQLite vs D1 row counts
@@ -350,7 +350,7 @@ function runCli(): void {
       ? args.out
       : path.join(process.cwd(), 'data', 'd1-data-import.sql')
   );
-  const databaseName = typeof args.db === 'string' ? args.db : 'buddy-elder-ai-db';
+  const databaseName = typeof args.db === 'string' ? args.db : 'buddy-ai-agent-db';
   const persistTo = typeof args['persist-to'] === 'string' ? args['persist-to'] : undefined;
   const target: 'local' | 'remote' | null = args['apply-remote']
     ? 'remote'

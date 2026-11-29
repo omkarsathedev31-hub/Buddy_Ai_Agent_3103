@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "buddy-elder-ai-api",
+  "name": "buddy-ai-agent-api",
   "main": "server/worker.ts",
   "compatibility_date": "2025-09-01",
   "compatibility_flags": ["nodejs_compat"],
@@ -10,13 +10,15 @@
   "vars": {
     "NODE_ENV": "production",
     "GEMINI_MODEL": "gemini-2.5-flash",
-    "GEMINI_FALLBACK_MODEL": "gemini-2.5-flash-lite"
+    "GEMINI_FALLBACK_MODEL": "gemini-2.5-flash-lite",
+    "APP_URL": "https://buddy-ai-agent.pages.dev",
+    "ALLOWED_ORIGINS": "https://buddy-ai-agent.pages.dev,https://*.buddy-ai-agent.pages.dev"
   },
   "d1_databases": [
     {
       "binding": "DB",
-      "database_name": "buddy-elder-ai-db",
-      "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID",
+      "database_name": "buddy-ai-agent-db",
+      "database_id": "82e419cd-236a-41cd-a27e-2a7e9feeaddb",
       "migrations_dir": "migrations"
     }
   ]
