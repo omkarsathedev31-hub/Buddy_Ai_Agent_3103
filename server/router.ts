@@ -257,9 +257,7 @@ export class WebRouter {
     const res = new RouterResponse();
 
     try {
-      req.body = await parseRequestBody(request, headers);
-
-      // Run global/prefix middlewares matching request path
+      // Run global/prefix middlewares matching request path (sets CORS & security headers first)
       for (const mw of this.middlewares) {
         if (mw.prefix !== null) {
           const matchesPrefix = pathname === mw.prefix || pathname.startsWith(`${mw.prefix}/`);
@@ -273,6 +271,8 @@ export class WebRouter {
           return res.toResponse();
         }
       }
+
+      req.body = await parseRequestBody(request, headers);
 
       // Match concrete route
       for (const route of this.routes) {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -50,15 +51,27 @@ async function waitForHealth(url: string, timeoutMs = 30_000): Promise<void> {
   throw new Error(`Timed out waiting for wrangler dev at ${url}`);
 }
 
-async function startWranglerWorker(persistDir: string): Promise<{
+async function startWranglerWorker(
+  persistDir: string,
+  extraVars: string[] = []
+): Promise<{
   url: string;
   stop: () => Promise<void>;
 }> {
+  const distIndexPath = path.resolve(process.cwd(), 'dist', 'index.html');
+  if (!fs.existsSync(distIndexPath)) {
+    execFileSync('npm', ['run', 'build'], { cwd: process.cwd(), stdio: 'pipe' });
+  }
   const port = await getFreePort();
   const inspectorPort = await getFreePort();
   const baseUrl = `http://127.0.0.1:${port}`;
   const logs: string[] = [];
   const wranglerBin = path.resolve(process.cwd(), 'node_modules', '.bin', 'wrangler');
+
+  const extraVarArgs: string[] = [];
+  for (const v of extraVars) {
+    extraVarArgs.push('--var', v);
+  }
 
   const child: ChildProcessWithoutNullStreams = spawn(
     wranglerBin,
@@ -81,6 +94,7 @@ async function startWranglerWorker(persistDir: string): Promise<{
       'JWT_SECRET:cloudflare-worker-test-jwt-secret-key-2026',
       '--var',
       'ADMIN_PASSCODE:CfAdminPass#2026',
+      ...extraVarArgs,
     ],
     {
       cwd: process.cwd(),
@@ -146,9 +160,22 @@ test('Cloudflare D1 migration SQL (0001 + 0002) is Wrangler-safe, preserves data
   const wranglerConfigRaw = fs.readFileSync(path.resolve(process.cwd(), 'wrangler.jsonc'), 'utf8');
   const wranglerConfig = JSON.parse(wranglerConfigRaw) as {
     name: string;
+    main: string;
+    assets?: {
+      directory: string;
+      binding?: string;
+      not_found_handling?: string;
+      run_worker_first?: string[] | boolean;
+    };
     d1_databases: Array<{ binding: string; database_name: string; database_id: string; migrations_dir?: string }>;
   };
-  assert.equal(wranglerConfig.name, 'buddy-ai-agent-api');
+  assert.equal(wranglerConfig.name, 'buddy-ai-agent');
+  assert.equal(wranglerConfig.main, 'server/app.ts');
+  assert.equal(wranglerConfig.assets?.directory, './dist');
+  assert.equal(wranglerConfig.assets?.binding, 'ASSETS');
+  assert.equal(wranglerConfig.assets?.not_found_handling, 'single-page-application');
+  assert.ok(Array.isArray(wranglerConfig.assets?.run_worker_first));
+  assert.ok(wranglerConfig.assets?.run_worker_first.includes('/api/*'));
   assert.equal(wranglerConfig.d1_databases[0]?.binding, 'DB');
   assert.equal(wranglerConfig.d1_databases[0]?.database_name, 'buddy-ai-agent-db');
   assert.equal(wranglerConfig.d1_databases[0]?.database_id, '82e419cd-236a-41cd-a27e-2a7e9feeaddb');
@@ -304,16 +331,46 @@ test('Live Cloudflare Worker (workerd) + D1 executes auth, session refresh, CORS
     assert.equal(healthRes.headers.get('access-control-allow-credentials'), 'true');
     const healthJson = (await healthRes.json()) as {
       ok: boolean;
-      database: { engine: string; durable: boolean; mode: string; ok: boolean };
+      workerRunning: boolean;
+      database: { engine: string; durable: boolean; mode: string; d1BindingPresent: boolean; ok: boolean };
       ai: { model: string; fallbackModel: string };
     };
     assert.equal(healthJson.ok, true);
+    assert.equal(healthJson.workerRunning, true);
     assert.equal(healthJson.database.engine, 'd1');
     assert.equal(healthJson.database.durable, true);
     assert.equal(healthJson.database.mode, 'cloudflare_d1');
+    assert.equal(healthJson.database.d1BindingPresent, true);
     assert.equal(healthJson.database.ok, true);
     assert.equal(healthJson.ai.model, 'gemini-2.5-flash');
     assert.equal(healthJson.ai.fallbackModel, 'gemini-2.5-flash-lite');
+
+    // Verify Workers Static Assets serve the React/Vite app and SPA fallback routes
+    const rootHtmlRes = await fetch(`${workerUrl}/`);
+    assert.equal(rootHtmlRes.status, 200);
+    assert.ok((rootHtmlRes.headers.get('content-type') || '').includes('text/html'));
+    const rootHtml = await rootHtmlRes.text();
+    assert.ok(rootHtml.includes('<div id="root">'));
+
+    const spaRouteRes = await fetch(`${workerUrl}/scam-check`);
+    assert.equal(spaRouteRes.status, 200);
+    assert.ok((spaRouteRes.headers.get('content-type') || '').includes('text/html'));
+
+    // Verify dedicated D1 connection test endpoint (/api/health/db)
+    const dbHealthRes = await fetch(`${workerUrl}/api/health/db`, {
+      headers: { Origin: pagesOrigin },
+    });
+    assert.equal(dbHealthRes.status, 200);
+    const dbHealthJson = (await dbHealthRes.json()) as {
+      ok: boolean;
+      connected: boolean;
+      engine: string;
+      tableCount: number;
+    };
+    assert.equal(dbHealthJson.ok, true);
+    assert.equal(dbHealthJson.connected, true);
+    assert.equal(dbHealthJson.engine, 'd1');
+    assert.ok(dbHealthJson.tableCount >= 21);
 
     const headHealthRes = await fetch(`${workerUrl}/api/health`, { method: 'HEAD' });
     assert.equal(headHealthRes.status, 200);
@@ -512,23 +569,37 @@ test('Live Cloudflare Worker (workerd) + D1 executes auth, session refresh, CORS
   }
 });
 
-test('Worker handler returns structured JSON 503 when env.DB binding is missing', async () => {
-  const { createWorkerHandler } = await import('../server/worker.ts');
-  const worker = createWorkerHandler();
+test('server/app.ts ExportedHandler routes /api/* via env.DB.prepare(...).all(), serves ASSETS, and handles missing DB safely', async () => {
+  const { default: appWorker } = await import('../server/app.ts');
+  const { testD1Connection } = await import('../server/d1-db.ts');
 
-  const healthRes = await worker.fetch(new Request('https://buddy-ai-agent-api.example.workers.dev/api/health'), {});
+  // 1. Missing env.DB binding returns structured JSON 503 safely
+  const missingDbCheck = await testD1Connection(undefined);
+  assert.equal(missingDbCheck.connected, false);
+  assert.equal(missingDbCheck.engine, 'd1');
+
+  const healthRes = await appWorker.fetch(new Request('https://buddy-ai-agent.example.workers.dev/api/health'), {});
   assert.equal(healthRes.status, 503);
   const healthBody = (await healthRes.json()) as {
     ok: boolean;
-    database: { engine: string; ok: boolean; mode: string };
+    workerRunning: boolean;
+    database: { engine: string; ok: boolean; mode: string; d1BindingPresent: boolean };
   };
   assert.equal(healthBody.ok, false);
+  assert.equal(healthBody.workerRunning, true);
   assert.equal(healthBody.database.engine, 'd1');
   assert.equal(healthBody.database.ok, false);
+  assert.equal(healthBody.database.d1BindingPresent, false);
   assert.equal(healthBody.database.mode, 'misconfigured');
 
-  const loginRes = await worker.fetch(
-    new Request('https://buddy-ai-agent-api.example.workers.dev/api/auth/login', {
+  const dbCheckRes = await appWorker.fetch(new Request('https://buddy-ai-agent.example.workers.dev/api/health/db'), {});
+  assert.equal(dbCheckRes.status, 503);
+  const dbCheckBody = (await dbCheckRes.json()) as { ok: boolean; connected: boolean };
+  assert.equal(dbCheckBody.ok, false);
+  assert.equal(dbCheckBody.connected, false);
+
+  const loginRes = await appWorker.fetch(
+    new Request('https://buddy-ai-agent.example.workers.dev/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'BuddyElderAI' },
       body: JSON.stringify({ email: 'test@example.com', password: 'password123' }),
@@ -538,6 +609,94 @@ test('Worker handler returns structured JSON 503 when env.DB binding is missing'
   assert.equal(loginRes.status, 503);
   const loginBody = (await loginRes.json()) as { code: string };
   assert.equal(loginBody.code, 'DATABASE_NOT_PERSISTENT');
+
+  // 2. Bound env.DB invokes env.DB.prepare(...).all() and non-/api/* routes delegate to env.ASSETS
+  const preparedQueries: string[] = [];
+  const fakeD1 = {
+    prepare(sql: string) {
+      preparedQueries.push(sql);
+      return {
+        bind() {
+          return this;
+        },
+        async all<T>() {
+          if (sql.includes('SELECT 1 AS ok')) {
+            return { results: [{ ok: 1 }] as T[], success: true };
+          }
+          if (sql.includes('sqlite_master')) {
+            const allTables = [
+              'users',
+              'sessions',
+              'password_resets',
+              'system_config',
+              'user_settings',
+              'user_preferences',
+              'emergency_contacts',
+              'caregiver_links',
+              'permission_requests',
+              'permission_history',
+              'conversations',
+              'messages',
+              'check_ins',
+              'scam_assessments',
+              'lesson_progress',
+              'alerts',
+              'reminders',
+              'notifications',
+              'messaging_onboarding',
+              'feedback',
+              'audit_logs',
+            ].map((name) => ({ name }));
+            return { results: allTables as T[], success: true };
+          }
+          return { results: [] as T[], success: true };
+        },
+        async run() {
+          return { meta: { changes: 0 } };
+        },
+      };
+    },
+    async batch() {
+      return [];
+    },
+  };
+
+  const directConn = await testD1Connection(fakeD1);
+  assert.equal(directConn.connected, true);
+
+  const okDbCheck = await appWorker.fetch(new Request('https://buddy-ai-agent.example.workers.dev/api/health/db'), {
+    DB: fakeD1,
+  });
+  assert.equal(okDbCheck.status, 200);
+  const okDbJson = (await okDbCheck.json()) as {
+    ok: boolean;
+    connected: boolean;
+    schemaReady: boolean;
+    engine: string;
+    tableCount: number;
+  };
+  assert.equal(okDbJson.ok, true);
+  assert.equal(okDbJson.connected, true);
+  assert.equal(okDbJson.schemaReady, true);
+  assert.equal(okDbJson.engine, 'd1');
+  assert.equal(okDbJson.tableCount, 21);
+  assert.ok(preparedQueries.some((q) => q.includes('SELECT 1 AS ok')));
+
+  let assetsCalled = false;
+  const assetRes = await appWorker.fetch(new Request('https://buddy-ai-agent.example.workers.dev/'), {
+    DB: fakeD1,
+    ASSETS: {
+      async fetch() {
+        assetsCalled = true;
+        return new Response('<html><body>Buddy</body></html>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html' },
+        });
+      },
+    },
+  });
+  assert.equal(assetsCalled, true);
+  assert.equal(assetRes.status, 200);
 });
 
 test('SQLite -> D1 migration script exports non-destructively, preserves row-count parity across all 21 tables, and preserves user login + data in Worker', async () => {
@@ -731,4 +890,376 @@ test('Cloudflare Pages Function proxy (functions/api/[[path]].ts) prevents HTTP 
   assert.equal(serviceBindingRes.status, 200);
   assert.equal(forwardedMethod, 'POST');
   assert.equal(forwardedUrl, 'https://buddy-ai-agent-3103.pages.dev/api/auth/login');
+});
+
+test('server/app.ts detects missing D1 tables (e.g. password_resets) and includes CORS headers on error responses', async () => {
+  const { default: appWorker } = await import('../server/app.ts');
+  const allowedOrigin = 'https://buddy-ai-agent-3103.pages.dev';
+
+  // Fake D1 where users exists, but password_resets is missing
+  const partialD1 = {
+    prepare(sql: string) {
+      return {
+        bind() {
+          return this;
+        },
+        async all<T>() {
+          if (sql.includes('SELECT 1 AS ok')) {
+            return { results: [{ ok: 1 }] as T[], success: true };
+          }
+          if (sql.includes('sqlite_master')) {
+            return { results: [{ name: 'users' }, { name: 'sessions' }] as T[], success: true };
+          }
+          if (sql.includes('FROM users WHERE email')) {
+            return { results: [{ id: 'u1', is_active: 1 }] as T[], success: true };
+          }
+          if (sql.includes('password_resets')) {
+            throw new Error('D1_ERROR: no such table: password_resets');
+          }
+          return { results: [] as T[], success: true };
+        },
+        async run() {
+          if (sql.includes('password_resets')) {
+            throw new Error('D1_ERROR: no such table: password_resets');
+          }
+          return { meta: { changes: 0 } };
+        },
+      };
+    },
+    async batch(statements: Array<{ run(): Promise<unknown> }>) {
+      for (const s of statements) await s.run();
+      return [];
+    },
+  };
+
+  // 1. /api/health/db reports missingTables cleanly with 503 JSON
+  const dbHealthRes = await appWorker.fetch(
+    new Request('https://buddy-ai-agent.example.workers.dev/api/health/db', {
+      headers: { Origin: allowedOrigin },
+    }),
+    { DB: partialD1, ALLOWED_ORIGINS: allowedOrigin }
+  );
+  assert.equal(dbHealthRes.status, 503);
+  assert.equal(dbHealthRes.headers.get('access-control-allow-origin'), allowedOrigin);
+  assert.equal(dbHealthRes.headers.get('access-control-allow-credentials'), 'true');
+  const dbHealthJson = (await dbHealthRes.json()) as {
+    ok: boolean;
+    schemaReady: boolean;
+    code: string;
+    missingTables: string[];
+  };
+  assert.equal(dbHealthJson.ok, false);
+  assert.equal(dbHealthJson.schemaReady, false);
+  assert.equal(dbHealthJson.code, 'DATABASE_SCHEMA_MISSING');
+  assert.ok(dbHealthJson.missingTables.includes('password_resets'));
+
+  // 2. /api/auth/forgot-password returns structured 503 DATABASE_SCHEMA_MISSING with CORS headers
+  const forgotMissingRes = await appWorker.fetch(
+    new Request('https://buddy-ai-agent.example.workers.dev/api/auth/forgot-password', {
+      method: 'POST',
+      headers: {
+        Origin: allowedOrigin,
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'BuddyElderAI',
+      },
+      body: JSON.stringify({ email: 'senior@example.com' }),
+    }),
+    { DB: partialD1, ALLOWED_ORIGINS: allowedOrigin }
+  );
+  assert.equal(forgotMissingRes.status, 503);
+  assert.equal(forgotMissingRes.headers.get('access-control-allow-origin'), allowedOrigin);
+  const forgotMissingJson = (await forgotMissingRes.json()) as { code: string; error: string };
+  assert.equal(forgotMissingJson.code, 'DATABASE_SCHEMA_MISSING');
+  assert.ok(forgotMissingJson.error.includes('password_resets'));
+
+  // 3. Invalid JSON 400 error response also preserves CORS headers
+  const badJsonRes = await appWorker.fetch(
+    new Request('https://buddy-ai-agent.example.workers.dev/api/auth/login', {
+      method: 'POST',
+      headers: {
+        Origin: allowedOrigin,
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'BuddyElderAI',
+      },
+      body: '{invalid-json',
+    }),
+    { DB: partialD1, ALLOWED_ORIGINS: allowedOrigin }
+  );
+  assert.equal(badJsonRes.status, 400);
+  assert.equal(badJsonRes.headers.get('access-control-allow-origin'), allowedOrigin);
+  assert.equal(badJsonRes.headers.get('access-control-allow-credentials'), 'true');
+  const badJsonBody = (await badJsonRes.json()) as { code: string };
+  assert.equal(badJsonBody.code, 'INVALID_JSON');
+});
+
+test('Live Cloudflare Worker (workerd) + D1 supports duplicate-signup 409, caregiver permissions, and Gemini AI success + quota failure isolation', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'buddy-cf-gemini-'));
+  let stopWorker: (() => Promise<void>) | undefined;
+  let geminiMode: 'ok' | 'quota' = 'ok';
+
+  // Local mock Gemini HTTP server reachable from workerd via GOOGLE_GEMINI_BASE_URL
+  const mockGeminiServer = http.createServer((req, res) => {
+    const reqUrl = req.url || '';
+    if (req.method === 'GET' && reqUrl.includes('/models')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          models: [
+            { name: 'models/gemini-2.5-flash', supportedGenerationMethods: ['generateContent'] },
+            { name: 'models/gemini-2.5-flash-lite', supportedGenerationMethods: ['generateContent'] },
+          ],
+        })
+      );
+      return;
+    }
+
+    if (req.method === 'POST' && reqUrl.includes(':generateContent')) {
+      if (geminiMode === 'quota') {
+        res.writeHead(429, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: {
+              code: 429,
+              status: 'RESOURCE_EXHAUSTED',
+              message: 'Quota exceeded for quota metric RequestsPerDay.',
+            },
+          })
+        );
+        return;
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                role: 'model',
+                parts: [{ text: 'Hello! Tap the green phone icon to answer a call safely.' }],
+              },
+              finishReason: 'STOP',
+            },
+          ],
+        })
+      );
+      return;
+    }
+
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: { code: 404, message: 'Not found' } }));
+  });
+
+  await new Promise<void>((resolve) => mockGeminiServer.listen(0, '127.0.0.1', () => resolve()));
+  const geminiAddr = mockGeminiServer.address() as { port: number };
+  const mockGeminiBaseUrl = `http://127.0.0.1:${geminiAddr.port}`;
+
+  try {
+    execFileSync(
+      'npx',
+      ['wrangler', 'd1', 'migrations', 'apply', 'buddy-ai-agent-db', '--local', '--persist-to', stateDir],
+      { cwd: process.cwd(), stdio: 'pipe' }
+    );
+
+    const started = await startWranglerWorker(stateDir, [
+      'GEMINI_API_KEY:AIzaSyFakeWorkerTestKey12345678901234567',
+      `GOOGLE_GEMINI_BASE_URL:${mockGeminiBaseUrl}`,
+    ]);
+    stopWorker = started.stop;
+    const workerUrl = started.url;
+
+    // 0. Verify /api/health/db passes with all 21 tables on live D1
+    const liveDbHealth = await fetch(`${workerUrl}/api/health/db`);
+    assert.equal(liveDbHealth.status, 200);
+    const liveDbJson = (await liveDbHealth.json()) as { ok: boolean; schemaReady: boolean; missingTables: string[] };
+    assert.equal(liveDbJson.ok, true);
+    assert.equal(liveDbJson.schemaReady, true);
+    assert.deepEqual(liveDbJson.missingTables, []);
+
+    // 1. Register Senior + Duplicate Signup 409 check
+    const seniorReg = await fetch(`${workerUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'BuddyElderAI' },
+      body: JSON.stringify({
+        name: 'Asha Senior',
+        email: 'asha.senior@example.com',
+        password: 'SeniorPassword#1',
+        role: 'senior',
+        language: 'en',
+      }),
+    });
+    assert.equal(seniorReg.status, 201);
+    const seniorData = (await seniorReg.json()) as { token: string; user: { id: string } };
+
+    const dupReg = await fetch(`${workerUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'BuddyElderAI' },
+      body: JSON.stringify({
+        name: 'Asha Duplicate',
+        email: 'asha.senior@example.com',
+        password: 'SeniorPassword#1',
+        role: 'senior',
+      }),
+    });
+    assert.equal(dupReg.status, 409);
+
+    // 2. Register Caregiver & verify role/invite permission enforcement
+    const caregiverReg = await fetch(`${workerUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'BuddyElderAI' },
+      body: JSON.stringify({
+        name: 'Rohan Caregiver',
+        email: 'rohan.caregiver@example.com',
+        password: 'CaregiverPassword#1',
+        role: 'caregiver',
+        language: 'en',
+      }),
+    });
+    assert.equal(caregiverReg.status, 201);
+    const caregiverData = (await caregiverReg.json()) as { token: string };
+
+    // Caregiver cannot access senior-only /api/checkins directly (403)
+    const forbiddenSeniorRoute = await fetch(`${workerUrl}/api/checkins`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'BuddyElderAI',
+        Authorization: `Bearer ${caregiverData.token}`,
+      },
+      body: JSON.stringify({ mood: 'good' }),
+    });
+    assert.equal(forbiddenSeniorRoute.status, 403);
+
+    // Senior creates caregiver invite -> Caregiver accepts -> Caregiver sees linked senior
+    const inviteRes = await fetch(`${workerUrl}/api/permissions/invite`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'BuddyElderAI',
+        Authorization: `Bearer ${seniorData.token}`,
+      },
+      body: JSON.stringify({ relationship: 'Son', sharingLevel: 'balanced' }),
+    });
+    assert.equal(inviteRes.status, 201);
+    const inviteJson = (await inviteRes.json()) as { inviteCode: string };
+    assert.ok(inviteJson.inviteCode.startsWith('BE-'));
+
+    const acceptRes = await fetch(`${workerUrl}/api/caregiver/link`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'BuddyElderAI',
+        Authorization: `Bearer ${caregiverData.token}`,
+      },
+      body: JSON.stringify({ inviteCode: inviteJson.inviteCode }),
+    });
+    assert.equal(acceptRes.status, 200);
+
+    const overviewRes = await fetch(`${workerUrl}/api/caregiver/dashboard`, {
+      headers: { Authorization: `Bearer ${caregiverData.token}` },
+    });
+    assert.equal(overviewRes.status, 200);
+    const overviewJson = (await overviewRes.json()) as { seniors: Array<{ seniorId: string; seniorName: string }> };
+    assert.equal(overviewJson.seniors[0]?.seniorId, seniorData.user.id);
+    assert.equal(overviewJson.seniors[0]?.seniorName, 'Asha Senior');
+
+    // 3. Gemini AI chat works inside workerd and persists messages in D1
+    const convRes = await fetch(`${workerUrl}/api/ai/conversations`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'BuddyElderAI',
+        Authorization: `Bearer ${seniorData.token}`,
+      },
+      body: JSON.stringify({ title: 'Phone Help', language: 'en' }),
+    });
+    assert.equal(convRes.status, 201);
+    const convData = (await convRes.json()) as { conversation: { id: string } };
+
+    const chatOkRes = await fetch(`${workerUrl}/api/ai/conversations/${convData.conversation.id}/messages`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'BuddyElderAI',
+        Authorization: `Bearer ${seniorData.token}`,
+      },
+      body: JSON.stringify({ message: 'How do I answer a call?', language: 'en' }),
+    });
+    assert.equal(chatOkRes.status, 200);
+    const chatOkJson = (await chatOkRes.json()) as {
+      assistantMessage: { content: string };
+      userMessage: { content: string };
+    };
+    assert.ok(chatOkJson.assistantMessage.content.includes('green phone icon'));
+
+    // 4. Gemini quota exhaustion returns structured 429 AI_QUOTA_EXHAUSTED (no fake AI answer) and auth still works
+    geminiMode = 'quota';
+    const chatQuotaRes = await fetch(`${workerUrl}/api/ai/conversations/${convData.conversation.id}/messages`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'BuddyElderAI',
+        Authorization: `Bearer ${seniorData.token}`,
+      },
+      body: JSON.stringify({ message: 'My question during quota outage', language: 'en' }),
+    });
+    assert.equal(chatQuotaRes.status, 429);
+    const chatQuotaJson = (await chatQuotaRes.json()) as {
+      code: string;
+      quotaExhausted: boolean;
+      userMessageSaved: boolean;
+    };
+    assert.equal(chatQuotaJson.code, 'AI_QUOTA_EXHAUSTED');
+    assert.equal(chatQuotaJson.quotaExhausted, true);
+    assert.equal(chatQuotaJson.userMessageSaved, true);
+
+    // Verify question was saved in D1 and login/session/password-reset still work independently of Gemini
+    const msgsRes = await fetch(`${workerUrl}/api/ai/conversations/${convData.conversation.id}/messages`, {
+      headers: { Authorization: `Bearer ${seniorData.token}` },
+    });
+    assert.equal(msgsRes.status, 200);
+    const msgsJson = (await msgsRes.json()) as { messages: Array<{ content: string; role: string }> };
+    assert.ok(msgsJson.messages.some((m) => m.role === 'user' && m.content === 'My question during quota outage'));
+
+    const postQuotaLogin = await fetch(`${workerUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'BuddyElderAI' },
+      body: JSON.stringify({ email: 'asha.senior@example.com', password: 'SeniorPassword#1' }),
+    });
+    assert.equal(postQuotaLogin.status, 200);
+    const postQuotaJson = (await postQuotaLogin.json()) as { token: string };
+
+    // 5. Forgot password writes to D1 password_resets without leaking devResetCode in production, and session restores cleanly
+    const forgotRes = await fetch(`${workerUrl}/api/auth/forgot-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'BuddyElderAI' },
+      body: JSON.stringify({ email: 'asha.senior@example.com' }),
+    });
+    assert.equal(forgotRes.status, 200);
+    const forgotJson = (await forgotRes.json()) as { ok: boolean; devResetCode?: string };
+    assert.equal(forgotJson.ok, true);
+    assert.equal(forgotJson.devResetCode, undefined);
+
+    const invalidResetRes = await fetch(`${workerUrl}/api/auth/reset-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'BuddyElderAI' },
+      body: JSON.stringify({
+        email: 'asha.senior@example.com',
+        code: '000000',
+        newPassword: 'SeniorPassword#2',
+      }),
+    });
+    assert.equal(invalidResetRes.status, 400);
+
+    const restoredSession = await fetch(`${workerUrl}/api/auth/session`, {
+      headers: { Authorization: `Bearer ${postQuotaJson.token}` },
+    });
+    assert.equal(restoredSession.status, 200);
+    const sessionJson = (await restoredSession.json()) as { authenticated: boolean; user: { email: string } };
+    assert.equal(sessionJson.authenticated, true);
+    assert.equal(sessionJson.user.email, 'asha.senior@example.com');
+  } finally {
+    if (stopWorker) await stopWorker();
+    await new Promise<void>((resolve) => mockGeminiServer.close(() => resolve()));
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
 });

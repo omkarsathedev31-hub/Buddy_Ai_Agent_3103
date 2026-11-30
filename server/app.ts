@@ -32,7 +32,8 @@ import {
   type AuthenticatedRequest,
   type RequestSessionResolution,
 } from './auth.ts';
-import { checkDatabaseHealth, DatabaseConfigError, getDatabaseStatus, getDb } from './db.ts';
+import { checkDatabaseHealth, DatabaseConfigError, getDatabaseStatus, getDb, runWithDb } from './db.ts';
+import { D1DbClient, type D1DatabaseLike } from './d1-db.ts';
 import {
   getAdminPasscode,
   getRawEnvMessagingNumber,
@@ -40,6 +41,7 @@ import {
   getRuntimeEnvVar,
   isWorkerRuntime,
   normalizePhoneWithCountryCode,
+  runWithRuntimeEnv,
 } from './env.ts';
 import { LESSONS_CATALOG } from './lessons.ts';
 import {
@@ -365,6 +367,7 @@ export function createApiRouter(): WebRouter {
     res.status(dbOk ? 200 : 503).json({
       ok: dbOk,
       status: dbOk ? 'ok' : 'degraded',
+      workerRunning: isWorkerRuntime(),
       runtime,
       ...(uptimeSeconds !== undefined ? { uptimeSeconds } : {}),
       ...(nodeVersion ? { nodeVersion } : {}),
@@ -376,10 +379,90 @@ export function createApiRouter(): WebRouter {
       },
       database: {
         ...dbStatus,
+        d1BindingPresent: dbStatus.mode === 'cloudflare_d1',
         ok: dbOk,
       },
       adminSetup,
     });
+  });
+
+  // Safe D1 / database connectivity & schema verification endpoint
+  router.get('/api/health/db', async (_req, res) => {
+    const startedAt = Date.now();
+    const dbStatus = getDatabaseStatus();
+    const requiredTables = [
+      'users',
+      'sessions',
+      'password_resets',
+      'system_config',
+      'user_settings',
+      'user_preferences',
+      'emergency_contacts',
+      'caregiver_links',
+      'permission_requests',
+      'permission_history',
+      'conversations',
+      'messages',
+      'check_ins',
+      'scam_assessments',
+      'lesson_progress',
+      'alerts',
+      'reminders',
+      'notifications',
+      'messaging_onboarding',
+      'feedback',
+      'audit_logs',
+    ];
+    try {
+      const db = getDb();
+      const ping = await db.queryOne<{ ok?: number }>('SELECT 1 AS ok');
+      const connected = ping?.ok === 1;
+      let existingTables = new Set<string>();
+      if (connected) {
+        try {
+          const rows = await db.queryAll<{ name: string }>(
+            `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`
+          );
+          existingTables = new Set(rows.map((r) => r.name));
+        } catch {
+          existingTables = new Set<string>();
+        }
+      }
+      const missingTables = connected ? requiredTables.filter((t) => !existingTables.has(t)) : requiredTables;
+      const schemaReady = connected && missingTables.length === 0;
+      res.status(schemaReady ? 200 : 503).json({
+        ok: schemaReady,
+        connected,
+        schemaReady,
+        engine: db.engine,
+        durable: dbStatus.durable,
+        mode: dbStatus.mode,
+        latencyMs: Date.now() - startedAt,
+        tableCount: existingTables.size,
+        missingTables,
+        ...(!connected
+          ? { error: 'Database connectivity check returned an unexpected response.' }
+          : missingTables.length > 0
+          ? {
+              code: 'DATABASE_SCHEMA_MISSING',
+              error: `Database schema is missing table(s): ${missingTables.join(', ')}. Run "npx wrangler d1 migrations apply buddy-ai-agent-db --remote".`,
+            }
+          : {}),
+      });
+    } catch (err) {
+      res.status(503).json({
+        ok: false,
+        connected: false,
+        schemaReady: false,
+        engine: dbStatus.engine,
+        durable: false,
+        mode: dbStatus.mode,
+        latencyMs: Date.now() - startedAt,
+        tableCount: 0,
+        missingTables: requiredTables,
+        error: err instanceof Error ? err.message : 'Database connection check failed.',
+      });
+    }
   });
 
   router.use('/api/auth', async (_req, res, next) => {
@@ -3050,6 +3133,21 @@ export function createApiRouter(): WebRouter {
       return;
     }
     const message = err instanceof Error ? err.message : 'Internal server error.';
+    const missingTableMatch = message.match(/no such table:\s*([a-z0-9_]+)/i);
+    if (missingTableMatch) {
+      console.error('[Buddy Elder AI Schema Missing]', {
+        endpoint: req.path,
+        table: missingTableMatch[1],
+      });
+      if (!res.headersSent) {
+        res.status(503).json({
+          success: false,
+          code: 'DATABASE_SCHEMA_MISSING',
+          error: `Database table "${missingTableMatch[1]}" is missing. Apply D1 migrations with "npx wrangler d1 migrations apply buddy-ai-agent-db --remote".`,
+        });
+      }
+      return;
+    }
     console.error('[Buddy Elder AI API Error]', {
       endpoint: req.path,
       method: req.method,
@@ -3066,3 +3164,86 @@ export function createApiRouter(): WebRouter {
 
   return router;
 }
+
+export interface WorkerExecutionContext {
+  waitUntil(promise: Promise<unknown>): void;
+  passThroughOnException(): void;
+}
+
+export interface AssetsFetcher {
+  fetch(request: Request | string, init?: RequestInit): Promise<Response>;
+}
+
+export interface WorkerEnv {
+  DB?: D1DatabaseLike;
+  ASSETS?: AssetsFetcher;
+  GEMINI_API_KEY?: string;
+  GOOGLE_GEMINI_API_KEY?: string;
+  GEMINI_MODEL?: string;
+  GEMINI_FALLBACK_MODEL?: string;
+  JWT_SECRET?: string;
+  ADMIN_PASSCODE?: string;
+  APP_URL?: string;
+  ALLOWED_ORIGINS?: string;
+  CF_PAGES_URL?: string;
+  BUDDY_MESSAGING_NUMBER?: string;
+  GOOGLE_GEMINI_BASE_URL?: string;
+  NODE_ENV?: string;
+}
+
+let cachedWorkerRouter: ReturnType<typeof createApiRouter> | null = null;
+
+function getWorkerRouter() {
+  if (!cachedWorkerRouter) {
+    cachedWorkerRouter = createApiRouter();
+  }
+  return cachedWorkerRouter;
+}
+
+export function createWorkerHandler() {
+  return {
+    async fetch(
+      request: Request,
+      env: WorkerEnv = {},
+      _ctx?: WorkerExecutionContext
+    ): Promise<Response> {
+      const url = new URL(request.url);
+      const isApiRequest = url.pathname === '/api' || url.pathname.startsWith('/api/');
+
+      if (!isApiRequest) {
+        if (env.ASSETS && typeof env.ASSETS.fetch === 'function') {
+          return env.ASSETS.fetch(request);
+        }
+        return new Response(
+          JSON.stringify({
+            success: false,
+            code: 'STATIC_ASSETS_NOT_BOUND',
+            error: 'Static assets binding (ASSETS) is not configured on this Worker.',
+          }),
+          {
+            status: 404,
+            headers: { 'Content-Type': 'application/json; charset=utf-8' },
+          }
+        );
+      }
+
+      const router = getWorkerRouter();
+      const runtimeEnv: Record<string, unknown> = {
+        NODE_ENV: 'production',
+        ...(env as Record<string, unknown>),
+      };
+
+      return runWithRuntimeEnv(runtimeEnv, async () => {
+        if (env.DB) {
+          const d1Client = new D1DbClient(env.DB);
+          return runWithDb(d1Client, () => router.handle(request));
+        }
+        return router.handle(request);
+      });
+    },
+  };
+}
+
+const workerHandler = createWorkerHandler();
+export default workerHandler;
+
