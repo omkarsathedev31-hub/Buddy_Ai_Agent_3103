@@ -134,7 +134,7 @@ export function resolveApiBase(
       return {
         baseUrl: '',
         configError:
-          'VITE_API_BASE_URL is not configured for this Cloudflare Pages deployment. Set VITE_API_BASE_URL to your deployed Cloudflare Worker URL (for example https://buddy-ai-agent.<subdomain>.workers.dev) and redeploy.',
+          'VITE_API_BASE_URL is not configured for this Cloudflare Pages deployment. Set VITE_API_BASE_URL to your deployed Cloudflare Worker URL (for example https://buddy-ai-agent2.<subdomain>.workers.dev) and redeploy.',
       };
     }
     return { baseUrl: '' };
@@ -200,7 +200,7 @@ export function resolveApiBase(
     return {
       baseUrl: '',
       configError:
-        'VITE_API_BASE_URL points to a Cloudflare Pages frontend (*.pages.dev). Configure it to your Cloudflare Worker URL (for example https://buddy-ai-agent.<subdomain>.workers.dev).',
+        'VITE_API_BASE_URL points to a Cloudflare Pages frontend (*.pages.dev). Configure it to your Cloudflare Worker URL (for example https://buddy-ai-agent2.<subdomain>.workers.dev).',
     };
   }
 

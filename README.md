@@ -4,7 +4,7 @@ Full-stack React + Vite + TypeScript application powered by **Cloudflare Workers
 
 ## Architecture
 
-- **Unified Full-Stack Worker (`buddy-ai-agent`)**: Configured in `wrangler.jsonc` with `"main": "server/app.ts"`.
+- **Unified Full-Stack Worker (`buddy-ai-agent2`)**: Configured in `wrangler.jsonc` with `"main": "server/app.ts"`.
   - `/api/*` requests are routed directly (`run_worker_first`) to the backend Worker `ExportedHandler` (`server/app.ts`) using `env.DB` (Cloudflare D1) and encrypted Worker secrets (`GEMINI_API_KEY`, `JWT_SECRET`, `ADMIN_PASSCODE`).
   - Frontend SPA routes and built Vite assets (`./dist`) are served through Cloudflare Workers Static Assets (`ASSETS` binding with `single-page-application` fallback).
 - **Database**: Cloudflare D1 (`buddy-ai-agent-db`, binding `DB`, non-destructive migrations in `migrations/`). Local Node development (`npm run dev`) uses local SQLite (`data/buddy-elder.db`).
@@ -29,7 +29,7 @@ npm test
 
 ---
 
-## Cloudflare Full-Stack Deployment (`buddy-ai-agent`)
+## Cloudflare Full-Stack Deployment (`buddy-ai-agent2`)
 
 ### 1. Authenticate & Verify Your Existing D1 Database ID
 ```bash
@@ -64,12 +64,12 @@ npx wrangler deploy
 ### 5. Verify Live Endpoints
 Replace `<your-subdomain>` with the `*.workers.dev` URL printed by `wrangler deploy`:
 ```bash
-curl -s https://buddy-ai-agent.<your-subdomain>.workers.dev/api/health
-curl -s https://buddy-ai-agent.<your-subdomain>.workers.dev/api/health/db
+curl -s https://buddy-ai-agent2.<your-subdomain>.workers.dev/api/health
+curl -s https://buddy-ai-agent2.<your-subdomain>.workers.dev/api/health/db
 ```
 Confirm:
 - `/api/health` returns JSON `200` with `"ok": true`, `"database.engine": "d1"`, `"database.ok": true`, and `"ai.configured": true`.
 - `/api/health/db` returns JSON `200` with `"connected": true`, `"engine": "d1"`, and `"tableCount": 21`.
-- Opening `https://buddy-ai-agent.<your-subdomain>.workers.dev/` loads the React UI and same-origin `/api/*` auth/AI/data flows work without CORS or HTTP 405 errors.
+- Opening `https://buddy-ai-agent2.<your-subdomain>.workers.dev/` loads the React UI and same-origin `/api/*` auth/AI/data flows work without CORS or HTTP 405 errors.
 
 See [`README-CLOUDFLARE.md`](./README-CLOUDFLARE.md) for SQLite-to-D1 data export/parity migration and optional Cloudflare Pages setup.

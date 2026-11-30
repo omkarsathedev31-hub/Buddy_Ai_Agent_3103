@@ -1,7 +1,7 @@
 # Buddy AI Agent — Cloudflare Free Deployment & Data Migration Guide
 
-Unified zero-budget architecture (`buddy-ai-agent`):
-1. **Unified Cloudflare Worker (`buddy-ai-agent`)** -> `main: "server/app.ts"` (`wrangler.jsonc`, `compatibility_flags: ["nodejs_compat"]`)
+Unified zero-budget architecture (`buddy-ai-agent2`):
+1. **Unified Cloudflare Worker (`buddy-ai-agent2`)** -> `main: "server/app.ts"` (`wrangler.jsonc`, `compatibility_flags: ["nodejs_compat"]`)
    - **Backend `/api/*` (`run_worker_first`)**: Web-Standard `ExportedHandler` in `server/app.ts` wired to Cloudflare D1 (`env.DB`) and encrypted Worker secrets (`wrangler secret put`).
    - **Frontend (`./dist`)**: Built React + Vite app served by **Cloudflare Workers Static Assets** (`assets.binding: "ASSETS"`, `not_found_handling: "single-page-application"`).
 2. **Database (SQLite-compatible)** -> **Cloudflare D1** (`buddy-ai-agent-db`, ID `82e419cd-236a-41cd-a27e-2a7e9feeaddb`, binding `DB`, migrations in `migrations/`)
@@ -12,7 +12,7 @@ Unified zero-budget architecture (`buddy-ai-agent`):
 
 ## 1. Pre-Configured Cloudflare Resources (`wrangler.jsonc`)
 
-- **Worker Name**: `buddy-ai-agent`
+- **Worker Name**: `buddy-ai-agent2`
 - **Worker Entrypoint (`main`)**: `server/app.ts`
 - **Static Assets**: `directory: "./dist"`, `binding: "ASSETS"`, `not_found_handling: "single-page-application"`, `run_worker_first: ["/api", "/api/*"]`
 - **D1 Binding**: `DB`
@@ -93,8 +93,8 @@ npx wrangler secret put ADMIN_PASSCODE
 npx wrangler secret put BUDDY_MESSAGING_NUMBER
 ```
 
-### Cloudflare Dashboard Settings (Worker `buddy-ai-agent`)
-In **Cloudflare Dashboard -> Workers & Pages -> `buddy-ai-agent` -> Settings**:
+### Cloudflare Dashboard Settings (Worker `buddy-ai-agent2`)
+In **Cloudflare Dashboard -> Workers & Pages -> `buddy-ai-agent2` -> Settings**:
 - **Build configuration** (if using Cloudflare Git deploys): Build command `npm run build`, Deploy command `npx wrangler deploy` (do **not** deploy `dist` alone without `wrangler.jsonc` / `main: "server/app.ts"`).
 - **Bindings -> D1 database**: Variable name `DB` -> Database `buddy-ai-agent-db` (`82e419cd-236a-41cd-a27e-2a7e9feeaddb`).
 - **Variables and Secrets (Secrets — encrypted)**: `GEMINI_API_KEY`, `JWT_SECRET`, `ADMIN_PASSCODE`, and optional `BUDDY_MESSAGING_NUMBER`.
@@ -109,8 +109,8 @@ npx wrangler deploy
 
 Verify both the Worker health and D1 connection test endpoints return JSON `200`:
 ```bash
-curl -s https://buddy-ai-agent.<your-subdomain>.workers.dev/api/health
-curl -s https://buddy-ai-agent.<your-subdomain>.workers.dev/api/health/db
+curl -s https://buddy-ai-agent2.<your-subdomain>.workers.dev/api/health
+curl -s https://buddy-ai-agent2.<your-subdomain>.workers.dev/api/health/db
 ```
 Confirm:
 - `/api/health`: `ok: true`, `database.engine: "d1"`, `database.ok: true`, `ai.configured: true`, `ai.model: "gemini-2.5-flash"`.
@@ -119,7 +119,7 @@ Confirm:
 ---
 
 ## 6. Post-Deploy Verification Checklist
-1. Open `https://buddy-ai-agent.<your-subdomain>.workers.dev/` and confirm the React/Vite UI loads and SPA client routes work on page refresh.
+1. Open `https://buddy-ai-agent2.<your-subdomain>.workers.dev/` and confirm the React/Vite UI loads and SPA client routes work on page refresh.
 2. Confirm `GET /api/health` and `GET /api/health/db` return JSON `200` with `database.engine === "d1"`.
 3. Test registration, login (`POST /api/auth/login` -> `200` / `401`, never `405`), forgot-password, logout, and browser reload session persistence (`/api/auth/session`).
 4. Open Ask Buddy (`/api/ai/conversations`), Learn Tech (`/api/lessons`), Is This Safe? (`/api/scam/analyze`), Daily Check-In (`/api/checkins`), Reminders (`/api/reminders`), Settings (`/api/settings`), and Admin Console (`/api/admin/overview`).

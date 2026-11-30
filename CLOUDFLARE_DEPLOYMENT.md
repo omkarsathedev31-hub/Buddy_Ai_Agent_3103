@@ -1,6 +1,6 @@
 # Buddy Elder AI — Cloudflare Workers + D1 Deployment Guide
 
-This repository runs as a **unified full-stack Cloudflare Worker** (`buddy-ai-agent`) defined in `wrangler.jsonc`:
+This repository runs as a **unified full-stack Cloudflare Worker** (`buddy-ai-agent2`) defined in `wrangler.jsonc`:
 - **Backend API (`/api/*`)**: `main: "server/app.ts"` (`ExportedHandler<WorkerEnv>`) routed first via `run_worker_first: ["/api", "/api/*"]`.
 - **Database**: Existing Cloudflare D1 database **`buddy-ai-agent-db`** (`82e419cd-236a-41cd-a27e-2a7e9feeaddb`) bound as **`DB`** (`env.DB.prepare(...).all()`).
 - **Frontend**: React + Vite production bundle in `./dist`, served via Cloudflare Workers Static Assets (`binding: "ASSETS"`, `not_found_handling: "single-page-application"`), using **same-origin `/api/*` requests** (no separate `VITE_API_BASE_URL` needed when deployed together).
@@ -16,7 +16,7 @@ This repository runs as a **unified full-stack Cloudflare Worker** (`buddy-ai-ag
    git commit -m "Migrate Buddy Elder AI backend to Cloudflare Workers + D1"
    git push -u origin cloudflare/d1-migration
    ```
-2. In **Cloudflare Dashboard -> Workers & Pages -> Create / `buddy-ai-agent` -> Settings -> Builds & deployments**, connect your GitHub repository.
+2. In **Cloudflare Dashboard -> Workers & Pages -> Create / `buddy-ai-agent2` -> Settings -> Builds & deployments**, connect your GitHub repository.
 3. Ensure **Build command** is `npm run build` and **Deploy command** is `npx wrangler deploy` (so Cloudflare deploys the Worker script in `wrangler.jsonc` + `./dist` assets together, never static-assets-only).
 
 ---
@@ -83,7 +83,7 @@ Verify the database in your Cloudflare account:
 npx wrangler d1 list
 ```
 
-In **Cloudflare Dashboard -> Workers & Pages -> `buddy-ai-agent` -> Settings -> Bindings**, confirm **D1 database** variable name **`DB`** is linked to **`buddy-ai-agent-db`**.
+In **Cloudflare Dashboard -> Workers & Pages -> `buddy-ai-agent2` -> Settings -> Bindings**, confirm **D1 database** variable name **`DB`** is linked to **`buddy-ai-agent-db`**.
 
 ---
 
@@ -138,8 +138,8 @@ npm run db:migrate:sqlite-to-d1 -- --source ./data/buddy-elder.db --apply-remote
 Replace `<your-subdomain>` with the `*.workers.dev` URL printed by `npx wrangler deploy`:
 
 ```bash
-curl -s https://buddy-ai-agent.<your-subdomain>.workers.dev/api/health
-curl -s https://buddy-ai-agent.<your-subdomain>.workers.dev/api/health/db
+curl -s https://buddy-ai-agent2.<your-subdomain>.workers.dev/api/health
+curl -s https://buddy-ai-agent2.<your-subdomain>.workers.dev/api/health/db
 ```
 
 Expected JSON (`HTTP 200`):
@@ -150,7 +150,7 @@ Expected JSON (`HTTP 200`):
 
 ## 10. Test Signup, Login, and Logout End-to-End
 
-1. Open `https://buddy-ai-agent.<your-subdomain>.workers.dev/` in a browser and confirm the React UI loads and refreshes cleanly on client routes.
+1. Open `https://buddy-ai-agent2.<your-subdomain>.workers.dev/` in a browser and confirm the React UI loads and refreshes cleanly on client routes.
 2. **Sign up** a new account (`POST /api/auth/register` -> `201`, never `405` or HTML).
 3. **Refresh the page** and verify the session persists (`GET /api/auth/session` -> `200`, `authenticated: true`).
 4. **Log out** (`POST /api/auth/logout` -> `200`) and **Log back in** (`POST /api/auth/login` -> `200`).

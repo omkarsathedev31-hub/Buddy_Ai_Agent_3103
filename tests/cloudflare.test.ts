@@ -169,7 +169,7 @@ test('Cloudflare D1 migration SQL (0001 + 0002) is Wrangler-safe, preserves data
     };
     d1_databases: Array<{ binding: string; database_name: string; database_id: string; migrations_dir?: string }>;
   };
-  assert.equal(wranglerConfig.name, 'buddy-ai-agent');
+  assert.equal(wranglerConfig.name, 'buddy-ai-agent2');
   assert.equal(wranglerConfig.main, 'server/app.ts');
   assert.equal(wranglerConfig.assets?.directory, './dist');
   assert.equal(wranglerConfig.assets?.binding, 'ASSETS');
