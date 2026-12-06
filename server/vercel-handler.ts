@@ -58,7 +58,11 @@ function buildWebHeaders(nodeHeaders: http.IncomingHttpHeaders): Headers {
   for (const [key, value] of Object.entries(nodeHeaders)) {
     if (value === undefined) continue;
     if (Array.isArray(value)) {
-      for (const item of value) headers.append(key, item);
+      if (key.toLowerCase() === 'cookie') {
+        headers.set(key, value.join('; '));
+      } else {
+        for (const item of value) headers.append(key, item);
+      }
     } else {
       headers.set(key, value);
     }
@@ -224,7 +228,9 @@ export async function writeWebResponse(webRes: Response, nodeRes: http.ServerRes
   if (!hasCacheControl) {
     nodeRes.setHeader('Cache-Control', 'no-store, max-age=0');
   }
-  if (setCookies.length > 0) {
+  if (setCookies.length === 1) {
+    nodeRes.setHeader('Set-Cookie', setCookies[0]);
+  } else if (setCookies.length > 1) {
     nodeRes.setHeader('Set-Cookie', setCookies);
   } else {
     const singleCookie = webRes.headers.get('set-cookie');

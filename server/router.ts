@@ -21,6 +21,8 @@ export interface RouterRequest {
   protocol: 'http' | 'https';
   secure: boolean;
   user?: PublicUser;
+  sessionId?: string;
+  sessionExpiresAt?: string;
   sessionTokenHash?: string;
 }
 

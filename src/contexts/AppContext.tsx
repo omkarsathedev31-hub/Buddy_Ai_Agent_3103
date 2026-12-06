@@ -113,10 +113,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       apiRequest<{
         authenticated: boolean;
         token?: string;
+        expiresAt?: string;
         user: PublicUser | null;
         settings: UserSettings | null;
         adminSetup: AdminSetupStatus;
         reason?: string;
+        reasonDetail?: string;
       }>('/api/auth/session'),
     ]);
 
@@ -127,12 +129,29 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
     let healthErrorMsg: string | null = null;
     if (healthOutcome.status === 'fulfilled') {
-      setBackendHealth({
-        status: 'healthy',
-        error: null,
-        apiBaseUrl: cfg.baseUrl,
-        details: healthOutcome.value,
-      });
+      const healthDetails = healthOutcome.value;
+      const missingVercelJwt =
+        healthDetails.runtime === 'vercel-serverless' &&
+        healthDetails.auth &&
+        healthDetails.auth.jwtSecretConfigured === false;
+      if (missingVercelJwt) {
+        healthErrorMsg =
+          healthDetails.auth?.warning ||
+          'JWT_SECRET is not configured in Vercel Environment Variables. Add a permanent random secret and redeploy.';
+        setBackendHealth({
+          status: 'degraded',
+          error: healthErrorMsg,
+          apiBaseUrl: cfg.baseUrl,
+          details: healthDetails,
+        });
+      } else {
+        setBackendHealth({
+          status: 'healthy',
+          error: null,
+          apiBaseUrl: cfg.baseUrl,
+          details: healthDetails,
+        });
+      }
     } else {
       const err = healthOutcome.reason;
       const isDegraded = err instanceof ApiError && err.status === 503;
@@ -166,6 +185,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setSettings(null);
         if (healthErrorMsg) {
           setSessionNotice(healthErrorMsg);
+        } else if (res.reasonDetail === 'jwt_invalid_signature') {
+          setSessionNotice(
+            'Your previous session is no longer valid because the server JWT signing key changed. Please sign in again.'
+          );
         } else if (res.reason === 'expired' || res.reason === 'not_found') {
           setSessionNotice('Your previous session expired. Please sign in again.');
         } else if (res.reason === 'inactive') {

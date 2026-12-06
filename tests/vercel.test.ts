@@ -126,6 +126,42 @@ test('vercel.json is valid and routes /api/* to /api (api/index.ts), exposes api
   );
 });
 
+test('TypeScript and Bun configs avoid global compilerOptions.types TS2688 errors on Vercel', () => {
+  const rootTsconfig = JSON.parse(
+    fs.readFileSync(path.resolve(process.cwd(), 'tsconfig.json'), 'utf8')
+  ) as { compilerOptions?: { types?: string[]; skipLibCheck?: boolean } };
+  assert.equal(
+    rootTsconfig.compilerOptions?.types,
+    undefined,
+    'Root tsconfig.json must not hardcode compilerOptions.types (prevents TS2688 in isolated Vercel builds)'
+  );
+  assert.equal(rootTsconfig.compilerOptions?.skipLibCheck, true);
+
+  const viteEnvPath = path.resolve(process.cwd(), 'src/vite-env.d.ts');
+  assert.ok(fs.existsSync(viteEnvPath), 'src/vite-env.d.ts must exist for Vite client types');
+  const viteEnv = fs.readFileSync(viteEnvPath, 'utf8');
+  assert.match(viteEnv, /\/\/\/\s*<reference\s+types="vite\/client"\s*\/>/);
+
+  const apiTsconfig = JSON.parse(
+    fs.readFileSync(path.resolve(process.cwd(), 'api/tsconfig.json'), 'utf8')
+  ) as { compilerOptions?: { types?: string[]; lib?: string[] }; exclude?: string[] };
+  assert.equal(apiTsconfig.compilerOptions?.types, undefined);
+  assert.ok(!(apiTsconfig.compilerOptions?.lib ?? []).includes('DOM'));
+  assert.ok((apiTsconfig.exclude ?? []).includes('../src'));
+
+  const bunfig = fs.readFileSync(path.resolve(process.cwd(), 'bunfig.toml'), 'utf8');
+  assert.match(bunfig, /linker\s*=\s*"hoisted"/);
+  assert.match(bunfig, /"@types\/\*"/);
+
+  const pkg = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8')) as {
+    dependencies?: Record<string, string>;
+    devDependencies?: Record<string, string>;
+  };
+  assert.ok(pkg.devDependencies?.['@types/node'], '@types/node must be listed in devDependencies');
+  assert.ok(pkg.dependencies?.vite || pkg.devDependencies?.vite, 'vite must be installed');
+});
+
+
 test('convertPlaceholdersToPg lexer converts only unquoted ? placeholders and preserves literals/comments/dollar-quotes', () => {
   assert.equal(
     convertPlaceholdersToPg(`SELECT * FROM users WHERE email = ? AND role = ?`),
@@ -973,3 +1009,311 @@ test('Non-destructive SQLite -> PostgreSQL migration preserves row-count parity 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Vercel runtime fails closed (503 JWT_SECRET_MISSING) when JWT_SECRET is missing or too short instead of generating random per-invocation secrets', async () => {
+  const pglite = new PGlite();
+  const prevJwt = process.env.JWT_SECRET;
+  const prevAuthJwt = process.env.AUTH_JWT_SECRET;
+  delete process.env.JWT_SECRET;
+  delete process.env.AUTH_JWT_SECRET;
+
+  try {
+    const pool = createPglitePoolAdapter(pglite);
+    await runPostgresMigrations(pool);
+    const db = new PgDbClient(pool);
+
+    const { server, baseUrl } = await startVercelTestServer(db, {
+      JWT_SECRET: '',
+      AUTH_JWT_SECRET: '',
+    });
+    try {
+      // /api/health reports auth.jwtSecretConfigured = false without leaking secrets
+      const healthRes = await fetch(`${baseUrl}/api/health`);
+      assert.equal(healthRes.status, 200);
+      const healthJson = (await healthRes.json()) as {
+        auth: { jwtSecretConfigured: boolean; source: string; warning: string | null };
+      };
+      assert.equal(healthJson.auth.jwtSecretConfigured, false);
+      assert.equal(healthJson.auth.source, 'missing');
+      assert.ok(healthJson.auth.warning?.includes('JWT_SECRET'));
+
+      // Unauthenticated GET /api/auth/session without any token still responds 200 authenticated:false
+      const guestSession = await fetch(`${baseUrl}/api/auth/session`);
+      assert.equal(guestSession.status, 200);
+      const guestJson = (await guestSession.json()) as { authenticated: boolean };
+      assert.equal(guestJson.authenticated, false);
+
+      // Registering without JWT_SECRET on Vercel returns 503 JWT_SECRET_MISSING (never issues a broken token)
+      const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'BuddyElderAI',
+        },
+        body: JSON.stringify({
+          name: 'No Secret User',
+          email: 'nosecret@example.com',
+          password: 'ValidPassword!1',
+          role: 'senior',
+        }),
+      });
+      assert.equal(regRes.status, 503);
+      const regJson = (await regRes.json()) as { code: string; error: string };
+      assert.equal(regJson.code, 'JWT_SECRET_MISSING');
+      assert.ok(regJson.error.includes('JWT_SECRET'));
+
+      // Protected route with existing cookie returns 503 JWT_SECRET_MISSING and does NOT wipe the cookie
+      const meRes = await fetch(`${baseUrl}/api/auth/me`, {
+        headers: { Cookie: 'buddy_session=a.b.c' },
+      });
+      assert.equal(meRes.status, 503);
+      const meJson = (await meRes.json()) as { code: string };
+      assert.equal(meJson.code, 'JWT_SECRET_MISSING');
+      assert.equal(meRes.headers.get('set-cookie'), null);
+
+      const sessionWithCookie = await fetch(`${baseUrl}/api/auth/session`, {
+        headers: { Cookie: 'buddy_session=a.b.c' },
+      });
+      assert.equal(sessionWithCookie.status, 503);
+      const swcJson = (await sessionWithCookie.json()) as { code: string };
+      assert.equal(swcJson.code, 'JWT_SECRET_MISSING');
+      assert.equal(sessionWithCookie.headers.get('set-cookie'), null);
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+
+    // Short JWT_SECRET (< 16 chars) also rejected on Vercel
+    const { server: shortSrv, baseUrl: shortUrl } = await startVercelTestServer(db, {
+      JWT_SECRET: 'too-short',
+    });
+    try {
+      const loginShort = await fetch(`${shortUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'BuddyElderAI',
+        },
+        body: JSON.stringify({ email: 'nosecret@example.com', password: 'ValidPassword!1' }),
+      });
+      assert.equal(loginShort.status, 503);
+      const shortJson = (await loginShort.json()) as { code: string };
+      assert.equal(shortJson.code, 'JWT_SECRET_MISSING');
+    } finally {
+      shortSrv.closeAllConnections?.();
+      await new Promise<void>((resolve) => shortSrv.close(() => resolve()));
+    }
+  } finally {
+    if (prevJwt !== undefined) process.env.JWT_SECRET = prevJwt;
+    if (prevAuthJwt !== undefined) process.env.AUTH_JWT_SECRET = prevAuthJwt;
+    await pglite.close();
+  }
+});
+
+test('Multi-container Vercel auth lifecycle: login, quote-normalized JWT_SECRET, /api/auth/me, concurrent dashboard calls, refresh, key mismatch, deleted user, and logout', async () => {
+  const { parseSessionExpiryMs } = await import('../server/auth.ts');
+  assert.ok(Number.isFinite(parseSessionExpiryMs(new Date('2026-12-13T10:00:00.000Z'))));
+  assert.equal(
+    parseSessionExpiryMs('2026-12-13 10:00:00'),
+    Date.parse('2026-12-13T10:00:00.000Z')
+  );
+  assert.equal(parseSessionExpiryMs(1800000000), 1800000000 * 1000);
+  assert.equal(parseSessionExpiryMs('1800000000000'), 1800000000000);
+
+  const pglite = new PGlite();
+  const sharedSecret = 'permanent-vercel-production-jwt-secret-64-chars-hex-1234567890abcdef';
+  try {
+    const pool = createPglitePoolAdapter(pglite);
+    await runPostgresMigrations(pool);
+    const db = new PgDbClient(pool);
+
+    // Container A signs with sharedSecret (wrapped in accidental dashboard quotes to verify normalization)
+    const containerA = await startVercelTestServer(db, {
+      JWT_SECRET: `"${sharedSecret}"`,
+    });
+    // Container B verifies across a separate serverless invocation with plain sharedSecret
+    const containerB = await startVercelTestServer(db, {
+      JWT_SECRET: sharedSecret,
+    });
+    // Container C simulates a rotated / mismatched JWT_SECRET
+    const containerC = await startVercelTestServer(db, {
+      JWT_SECRET: 'completely-different-rotated-jwt-secret-key-at-least-32-chars!!',
+    });
+
+    try {
+      // 1. Register on Container A
+      const regRes = await fetch(`${containerA.baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'BuddyElderAI',
+          'X-Forwarded-Proto': 'https',
+        },
+        body: JSON.stringify({
+          name: 'Sunita Patil',
+          email: 'sunita.multi@example.com',
+          password: 'StrongPassword!99',
+          role: 'senior',
+          language: 'mr',
+        }),
+      });
+      assert.equal(regRes.status, 201);
+      const regJson = (await regRes.json()) as { token: string; expiresAt: string; user: { id: string; role: string } };
+      assert.ok(regJson.token);
+      assert.ok(Date.parse(regJson.expiresAt) > Date.now());
+
+      // 2. Login on Container A -> verify cookie attributes (HttpOnly, Secure, SameSite=None, Partitioned, Path=/, Expires, Max-Age)
+      const loginRes = await fetch(`${containerA.baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'BuddyElderAI',
+          'X-Forwarded-Proto': 'https',
+        },
+        body: JSON.stringify({ email: 'sunita.multi@example.com', password: 'StrongPassword!99' }),
+      });
+      assert.equal(loginRes.status, 200);
+      const setCookie = loginRes.headers.get('set-cookie') || '';
+      assert.ok(setCookie.includes('buddy_session='));
+      assert.ok(setCookie.includes('HttpOnly'));
+      assert.ok(setCookie.includes('Secure'));
+      assert.ok(setCookie.includes('SameSite=None'));
+      assert.ok(setCookie.includes('Partitioned'));
+      assert.ok(setCookie.includes('Path=/'));
+      assert.ok(setCookie.includes('Max-Age='));
+      assert.ok(setCookie.includes('Expires='));
+      const cookiePair = setCookie.split(';')[0];
+
+      const loginJson = (await loginRes.json()) as {
+        token: string;
+        expiresAt: string;
+        user: { id: string; email: string; role: string };
+        settings: { user_id: string };
+      };
+      assert.ok(loginJson.token);
+      assert.ok(Date.parse(loginJson.expiresAt) > Date.now());
+      assert.equal(loginJson.user.role, 'senior');
+      assert.equal(loginJson.settings.user_id, loginJson.user.id);
+
+      // 3. Immediately fire concurrent dashboard + /api/auth/me + AI conversations on Container B
+      const [meBearer, meCookie, notifRes, checkinsRes, lessonsRes, convsRes] = await Promise.all([
+        fetch(`${containerB.baseUrl}/api/auth/me`, {
+          headers: { Authorization: `Bearer ${loginJson.token}` },
+        }),
+        fetch(`${containerB.baseUrl}/api/auth/me`, {
+          headers: { Cookie: cookiePair },
+        }),
+        fetch(`${containerB.baseUrl}/api/notifications`, {
+          headers: { Authorization: `Bearer ${loginJson.token}`, Cookie: cookiePair },
+        }),
+        fetch(`${containerB.baseUrl}/api/checkins`, {
+          headers: { Authorization: `Bearer ${loginJson.token}`, Cookie: cookiePair },
+        }),
+        fetch(`${containerB.baseUrl}/api/lessons`, {
+          headers: { Authorization: `Bearer ${loginJson.token}`, Cookie: cookiePair },
+        }),
+        fetch(`${containerB.baseUrl}/api/ai/conversations`, {
+          headers: { Authorization: `Bearer ${loginJson.token}`, Cookie: cookiePair },
+        }),
+      ]);
+      assert.equal(meBearer.status, 200);
+      const meBody = (await meBearer.json()) as {
+        user: { id: string; role: string };
+        session: { id: string; expiresAt: string };
+      };
+      assert.equal(meBody.user.id, loginJson.user.id);
+      assert.equal(meBody.user.role, 'senior');
+      assert.ok(meBody.session.id);
+      assert.ok(meBody.session.expiresAt);
+      assert.equal(meCookie.status, 200);
+      assert.equal(notifRes.status, 200);
+      assert.equal(checkinsRes.status, 200);
+      assert.equal(lessonsRes.status, 200);
+      assert.equal(convsRes.status, 200);
+
+      // 4. Simulated browser refresh on Container B (cookie only, no in-memory Bearer)
+      const refreshRes = await fetch(`${containerB.baseUrl}/api/auth/session`, {
+        headers: { Cookie: cookiePair },
+      });
+      assert.equal(refreshRes.status, 200);
+      const refreshJson = (await refreshRes.json()) as {
+        authenticated: boolean;
+        token: string;
+        expiresAt: string;
+        user: { id: string; role: string };
+      };
+      assert.equal(refreshJson.authenticated, true);
+      assert.equal(refreshJson.token, loginJson.token);
+      assert.equal(refreshJson.user.role, 'senior');
+      assert.ok(refreshJson.expiresAt);
+
+      // 5. Missing token & malformed token on /api/auth/me
+      const missingRes = await fetch(`${containerB.baseUrl}/api/auth/me`);
+      assert.equal(missingRes.status, 401);
+      assert.equal(((await missingRes.json()) as { code: string }).code, 'AUTH_REQUIRED');
+
+      const malformedRes = await fetch(`${containerB.baseUrl}/api/auth/me`, {
+        headers: { Authorization: 'Bearer not-a-jwt' },
+      });
+      assert.equal(malformedRes.status, 401);
+      const malformedJson = (await malformedRes.json()) as { code: string; reason: string };
+      assert.equal(malformedJson.code, 'SESSION_NOT_FOUND');
+      assert.equal(malformedJson.reason, 'jwt_malformed');
+
+      // 6. Mismatched JWT_SECRET on Container C returns explicit jwt_invalid_signature reason
+      const mismatchMe = await fetch(`${containerC.baseUrl}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${loginJson.token}` },
+      });
+      assert.equal(mismatchMe.status, 401);
+      const mismatchJson = (await mismatchMe.json()) as { code: string; reason: string; error: string };
+      assert.equal(mismatchJson.code, 'SESSION_NOT_FOUND');
+      assert.equal(mismatchJson.reason, 'jwt_invalid_signature');
+      assert.ok(mismatchJson.error.includes('JWT_SECRET'));
+
+      const mismatchSession = await fetch(`${containerC.baseUrl}/api/auth/session`, {
+        headers: { Authorization: `Bearer ${loginJson.token}` },
+      });
+      assert.equal(mismatchSession.status, 200);
+      const mismatchSessionJson = (await mismatchSession.json()) as {
+        authenticated: boolean;
+        reasonDetail: string;
+      };
+      assert.equal(mismatchSessionJson.authenticated, false);
+      assert.equal(mismatchSessionJson.reasonDetail, 'jwt_invalid_signature');
+
+      // 7. Logout on Container B invalidates old token across both Bearer and Cookie
+      const logoutRes = await fetch(`${containerB.baseUrl}/api/auth/logout`, {
+        method: 'POST',
+        headers: {
+          'X-Requested-With': 'BuddyElderAI',
+          Authorization: `Bearer ${loginJson.token}`,
+          Cookie: cookiePair,
+        },
+      });
+      assert.equal(logoutRes.status, 200);
+
+      const afterLogoutBearer = await fetch(`${containerA.baseUrl}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${loginJson.token}` },
+      });
+      assert.equal(afterLogoutBearer.status, 401);
+      const afterLogoutJson = (await afterLogoutBearer.json()) as { code: string; reason: string };
+      assert.equal(afterLogoutJson.code, 'SESSION_NOT_FOUND');
+      assert.equal(afterLogoutJson.reason, 'session_row_missing');
+
+      // 8. Deleted user cascade rejects existing registration token
+      await db.execute(`DELETE FROM users WHERE id = ?`, [loginJson.user.id]);
+      const deletedUserRes = await fetch(`${containerB.baseUrl}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${regJson.token}` },
+      });
+      assert.equal(deletedUserRes.status, 401);
+    } finally {
+      for (const srv of [containerA.server, containerB.server, containerC.server]) {
+        srv.closeAllConnections?.();
+        await new Promise<void>((resolve) => srv.close(() => resolve()));
+      }
+    }
+  } finally {
+    await pglite.close();
+  }
+});
+

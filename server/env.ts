@@ -270,20 +270,108 @@ export function getRawEnvMessagingNumber(): string | null {
   return raw!.trim();
 }
 
-let ephemeralFallbackJwtSecret: string | null = null;
+export class JwtConfigError extends Error {
+  readonly code = 'JWT_SECRET_MISSING';
+  readonly isJwtConfigError = true;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'JwtConfigError';
+  }
+}
+
+let ephemeralLocalJwtSecret: string | null = null;
+let warnedLocalEphemeralJwt = false;
+
+function normalizeJwtSecretValue(raw: string | undefined | null): string {
+  if (!raw) return '';
+  let value = raw.replace(/[\u200B-\u200D\u2060\uFEFF]/g, '').trim();
+  const quotes = '"\'`\u201C\u201D\u2018\u2019';
+  for (let i = 0; i < 2; i++) {
+    if (value.length >= 2 && quotes.includes(value[0]) && quotes.includes(value[value.length - 1])) {
+      value = value.slice(1, -1).trim();
+    }
+  }
+  return value;
+}
+
+export interface JwtConfigStatus {
+  configured: boolean;
+  source: 'env' | 'ephemeral-local' | 'missing';
+  length: number;
+  fingerprint: string | null;
+  warning: string | null;
+}
+
+export function getJwtConfigStatus(): JwtConfigStatus {
+  const raw = getRuntimeEnvVar('JWT_SECRET') || getRuntimeEnvVar('AUTH_JWT_SECRET');
+  const normalized = normalizeJwtSecretValue(raw);
+  if (normalized && !isPlaceholderValue(normalized) && normalized.length >= 16) {
+    return {
+      configured: true,
+      source: 'env',
+      length: normalized.length,
+      fingerprint: crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 8),
+      warning: null,
+    };
+  }
+  if (isVercelRuntime()) {
+    const reason =
+      normalized && !isPlaceholderValue(normalized) && normalized.length < 16
+        ? 'JWT_SECRET is shorter than 16 characters.'
+        : 'JWT_SECRET is not configured in Vercel Project Settings -> Environment Variables.';
+    return {
+      configured: false,
+      source: 'missing',
+      length: normalized.length,
+      fingerprint: null,
+      warning: `${reason} Set a permanent random JWT_SECRET (e.g. generated with "openssl rand -hex 32") for Production and Preview, then redeploy.`,
+    };
+  }
+  return {
+    configured: false,
+    source: 'ephemeral-local',
+    length: normalized.length,
+    fingerprint: ephemeralLocalJwtSecret
+      ? crypto.createHash('sha256').update(ephemeralLocalJwtSecret).digest('hex').slice(0, 8)
+      : null,
+    warning: 'Using single-process in-memory JWT secret for local development. Set JWT_SECRET in .env to keep sessions across server restarts.',
+  };
+}
 
 export function isJwtSecretConfiguredInEnv(): boolean {
-  const raw = getRuntimeEnvVar('JWT_SECRET') || getRuntimeEnvVar('AUTH_JWT_SECRET');
-  return Boolean(raw && !isPlaceholderValue(raw) && raw.trim().length >= 16);
+  return getJwtConfigStatus().configured;
 }
 
 export function getJwtSecret(): string {
   const raw = getRuntimeEnvVar('JWT_SECRET') || getRuntimeEnvVar('AUTH_JWT_SECRET');
-  if (raw && !isPlaceholderValue(raw)) {
-    return raw.trim();
+  const normalized = normalizeJwtSecretValue(raw);
+  if (normalized && !isPlaceholderValue(normalized)) {
+    if (isVercelRuntime() && normalized.length < 16) {
+      throw new JwtConfigError(
+        'JWT_SECRET in Vercel Environment Variables must be at least 16 characters (32+ random bytes recommended, e.g. "openssl rand -hex 32"). Update JWT_SECRET and redeploy.'
+      );
+    }
+    return normalized;
   }
-  if (!ephemeralFallbackJwtSecret) {
-    ephemeralFallbackJwtSecret = crypto.randomBytes(32).toString('hex');
+
+  // Never silently generate a random per-invocation secret on Vercel Serverless:
+  // concurrent/cold-started containers would sign and verify with different keys,
+  // immediately invalidating newly created sessions.
+  if (isVercelRuntime()) {
+    throw new JwtConfigError(
+      'JWT_SECRET is not configured in Vercel Project Settings -> Environment Variables. Add a permanent random JWT_SECRET (e.g. "openssl rand -hex 32") for both Production and Preview, then redeploy.'
+    );
   }
-  return ephemeralFallbackJwtSecret;
+
+  if (!ephemeralLocalJwtSecret) {
+    ephemeralLocalJwtSecret = crypto.randomBytes(32).toString('hex');
+    if (!warnedLocalEphemeralJwt && getRuntimeEnvVar('NODE_ENV') !== 'test') {
+      warnedLocalEphemeralJwt = true;
+      console.warn(
+        '[Buddy Auth Config] JWT_SECRET is not set; using an in-memory secret for this local Node.js process. Set JWT_SECRET in .env to keep sessions across restarts.'
+      );
+    }
+  }
+  return ephemeralLocalJwtSecret;
 }

@@ -22,6 +22,7 @@ import {
   hasSessionCookieHeader,
   hashPassword,
   hashToken,
+  logAuthDiagnostic,
   requireAuth,
   requireRole,
   resolveSessionForRequest,
@@ -36,10 +37,12 @@ import { checkDatabaseHealth, DatabaseConfigError, getDatabaseStatus, getDb } fr
 import { ensurePostgresSchema, isMissingRelationError } from './pg-schema.ts';
 import {
   getAdminPasscode,
+  getJwtConfigStatus,
   getRawEnvMessagingNumber,
   getRuntimeEnvSnapshot,
   getRuntimeEnvVar,
   isVercelRuntime,
+  JwtConfigError,
   normalizePhoneWithCountryCode,
 } from './env.ts';
 import { LESSONS_CATALOG } from './lessons.ts';
@@ -393,6 +396,7 @@ export function createApiRouter(): WebRouter {
         ? process.version
         : undefined;
 
+    const jwtStatus = getJwtConfigStatus();
     res.status(dbOk ? 200 : 503).json({
       ok: dbOk,
       status: dbOk ? 'ok' : 'degraded',
@@ -400,6 +404,11 @@ export function createApiRouter(): WebRouter {
       ...(uptimeSeconds !== undefined ? { uptimeSeconds } : {}),
       ...(nodeVersion ? { nodeVersion } : {}),
       ai: getAiStatus(),
+      auth: {
+        jwtSecretConfigured: jwtStatus.configured,
+        source: jwtStatus.source,
+        warning: jwtStatus.warning,
+      },
       messaging: {
         configured: messaging.configured,
         number: messaging.number,
@@ -501,7 +510,7 @@ export function createApiRouter(): WebRouter {
     await next();
   });
 
-  // Session Inspection
+  // Session Inspection (non-failing check used on app boot / browser refresh)
   router.get('/api/auth/session', async (req: AuthenticatedRequest, res) => {
     let adminSetup: Awaited<ReturnType<typeof hasAdminConfigured>>;
     let resolution: RequestSessionResolution;
@@ -509,6 +518,18 @@ export function createApiRouter(): WebRouter {
       adminSetup = await hasAdminConfigured();
       resolution = await resolveSessionForRequest(req);
     } catch (err) {
+      if (err instanceof JwtConfigError) {
+        console.error('[Buddy Auth Session Config Error]', {
+          endpoint: req.path,
+          code: err.code,
+        });
+        res.status(503).json({
+          success: false,
+          code: err.code,
+          error: err.message,
+        });
+        return;
+      }
       const missingRel = isMissingRelationError(err);
       console.error('[Buddy Auth Session DB Error]', {
         endpoint: req.path,
@@ -533,7 +554,9 @@ export function createApiRouter(): WebRouter {
         user: null,
         settings: null,
         adminSetup,
-        ...(resolution.status !== 'missing' ? { reason: resolution.status } : {}),
+        ...(resolution.status !== 'missing'
+          ? { reason: resolution.status, reasonDetail: resolution.detail }
+          : {}),
       });
       return;
     }
@@ -546,11 +569,37 @@ export function createApiRouter(): WebRouter {
     res.json({
       authenticated: true,
       token: resolution.token,
+      expiresAt: resolution.expiresAt,
       user: resolution.user,
       settings,
       adminSetup,
     });
   });
+
+  // Protected Current-User Endpoint
+  router.get(
+    '/api/auth/me',
+    async (req: AuthenticatedRequest, _res, next) => {
+      logAuthDiagnostic('AUTH_ME_REQUEST_RECEIVED', {
+        endpoint: req.path,
+        hasAuthorizationHeader: typeof req.headers.authorization === 'string' && /^Bearer\s+/i.test(req.headers.authorization),
+        hasSessionCookie: hasSessionCookieHeader(req),
+      });
+      await next();
+    },
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const settings = await ensureDefaultSettings(req.user!.id);
+      res.json({
+        user: req.user!,
+        settings,
+        session: {
+          id: req.sessionId ?? null,
+          expiresAt: req.sessionExpiresAt ?? null,
+        },
+      });
+    }
+  );
 
   // Register (Senior or Caregiver only)
   router.post('/api/auth/register', authLimiter, async (req, res) => {
@@ -640,6 +689,7 @@ export function createApiRouter(): WebRouter {
       },
       settings,
       token: session.token,
+      expiresAt: session.expiresAt,
     });
   });
 
@@ -647,6 +697,12 @@ export function createApiRouter(): WebRouter {
   router.post('/api/auth/login', authLimiter, async (req, res) => {
     const { email, password } = (req.body ?? {}) as { email?: string; password?: string };
     const cleanEmail = email?.trim().toLowerCase();
+    logAuthDiagnostic('LOGIN_REQUEST_RECEIVED', {
+      endpoint: req.path,
+      hasEmail: Boolean(cleanEmail),
+      hasPassword: Boolean(password),
+      secure: req.secure,
+    });
     if (!cleanEmail || !password) {
       res.status(400).json({ error: 'Email and password are required.' });
       return;
@@ -661,24 +717,56 @@ export function createApiRouter(): WebRouter {
       role: UserRole;
       password_hash: string;
       language: SupportedLanguage;
-      is_active: number;
+      is_active: number | boolean | string;
       created_at: string;
     }>(`SELECT * FROM users WHERE email = ? LIMIT 1`, [cleanEmail]);
 
     if (!row || !verifyPassword(password, row.password_hash)) {
+      logAuthDiagnostic('CREDENTIALS_VALIDATED', {
+        valid: false,
+        userFound: Boolean(row),
+      });
       res.status(401).json({ error: 'Invalid email or password.' });
       return;
     }
 
-    if (!row.is_active) {
+    const isActive =
+      typeof row.is_active === 'boolean'
+        ? row.is_active
+        : typeof row.is_active === 'string'
+          ? row.is_active !== '0' && row.is_active.toLowerCase() !== 'false'
+          : row.is_active !== 0;
+
+    if (!isActive) {
+      logAuthDiagnostic('CREDENTIALS_VALIDATED', {
+        valid: false,
+        userFound: true,
+        reason: 'inactive',
+        userId: row.id,
+      });
       res.status(403).json({ error: 'This account is inactive. Please contact an administrator.' });
       return;
     }
+
+    logAuthDiagnostic('CREDENTIALS_VALIDATED', {
+      valid: true,
+      userId: row.id,
+      role: row.role,
+    });
 
     const settings = await ensureDefaultSettings(row.id);
     const session = await createSession(row.id);
     setSessionCookie(req, res, session.token);
     await recordAuditLog(row.id, 'user.login', 'sessions', { role: row.role });
+
+    logAuthDiagnostic('AUTH_RESPONSE_SENT', {
+      userId: row.id,
+      role: row.role,
+      sessionIdPrefix: session.sessionId.slice(0, 8),
+      expiresAt: session.expiresAt,
+      cookieSet: true,
+      tokenIncluded: true,
+    });
 
     res.json({
       user: {
@@ -688,11 +776,12 @@ export function createApiRouter(): WebRouter {
         phone: row.phone,
         role: row.role,
         language: row.language,
-        is_active: Boolean(row.is_active),
+        is_active: true,
         created_at: row.created_at,
       },
       settings,
       token: session.token,
+      expiresAt: session.expiresAt,
     });
   });
 
@@ -766,6 +855,7 @@ export function createApiRouter(): WebRouter {
       user: { ...userRow, is_active: Boolean(userRow.is_active) },
       settings,
       token: session.token,
+      expiresAt: session.expiresAt,
     });
   });
 
@@ -862,6 +952,7 @@ export function createApiRouter(): WebRouter {
       user: { ...adminRow, is_active: Boolean(adminRow.is_active) },
       settings,
       token: session.token,
+      expiresAt: session.expiresAt,
     });
   });
 
@@ -3149,6 +3240,20 @@ export function createApiRouter(): WebRouter {
         code: 'INVALID_JSON',
         error: 'Invalid JSON request body.',
       });
+      return;
+    }
+    if (err instanceof JwtConfigError) {
+      console.error('[Buddy Elder AI Auth Config Error]', {
+        endpoint: req.path,
+        code: err.code,
+      });
+      if (!res.headersSent) {
+        res.status(503).json({
+          success: false,
+          code: err.code,
+          error: err.message,
+        });
+      }
       return;
     }
     if (err instanceof DatabaseConfigError) {

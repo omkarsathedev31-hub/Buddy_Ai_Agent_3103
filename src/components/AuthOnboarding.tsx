@@ -79,10 +79,29 @@ export function AuthOnboarding() {
     setError(null);
     setSubmitting(true);
     try {
-      const res = await apiRequest<{ user: PublicUser; settings: UserSettings; token: string }>('/api/auth/login', {
+      const res = await apiRequest<{
+        user: PublicUser;
+        settings: UserSettings;
+        token: string;
+        expiresAt?: string;
+      }>('/api/auth/login', {
         method: 'POST',
         body: { email, password },
       });
+      console.debug('[Buddy Auth] TOKEN_RECEIVED_BY_FRONTEND', {
+        flow: 'login',
+        hasToken: Boolean(res?.token),
+        hasUser: Boolean(res?.user?.id),
+        role: res?.user?.role ?? null,
+        hasExpiresAt: Boolean(res?.expiresAt),
+      });
+      if (!res?.user || !res?.settings || !res?.token) {
+        throw new ApiError(
+          'Login succeeded without a valid session token from the server. Please try again.',
+          502,
+          'INVALID_AUTH_RESPONSE'
+        );
+      }
       setAuthData(res.user, res.settings, res.token);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Unable to sign in.');
@@ -96,7 +115,12 @@ export function AuthOnboarding() {
     setError(null);
     setSubmitting(true);
     try {
-      const res = await apiRequest<{ user: PublicUser; settings: UserSettings; token: string }>('/api/auth/register', {
+      const res = await apiRequest<{
+        user: PublicUser;
+        settings: UserSettings;
+        token: string;
+        expiresAt?: string;
+      }>('/api/auth/register', {
         method: 'POST',
         body: {
           name,
@@ -107,6 +131,20 @@ export function AuthOnboarding() {
           language: guestLanguage,
         },
       });
+      console.debug('[Buddy Auth] TOKEN_RECEIVED_BY_FRONTEND', {
+        flow: 'register',
+        hasToken: Boolean(res?.token),
+        hasUser: Boolean(res?.user?.id),
+        role: res?.user?.role ?? null,
+        hasExpiresAt: Boolean(res?.expiresAt),
+      });
+      if (!res?.user || !res?.settings || !res?.token) {
+        throw new ApiError(
+          'Registration succeeded without a valid session token from the server. Please sign in again.',
+          502,
+          'INVALID_AUTH_RESPONSE'
+        );
+      }
       setAuthData(res.user, res.settings, res.token);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Unable to create account.');
@@ -166,12 +204,31 @@ export function AuthOnboarding() {
     setSubmitting(true);
     try {
       const endpoint = isAdminClaimNeeded ? '/api/auth/admin/claim' : '/api/auth/admin/login';
-      const res = await apiRequest<{ user: PublicUser; settings: UserSettings; token: string }>(endpoint, {
+      const res = await apiRequest<{
+        user: PublicUser;
+        settings: UserSettings;
+        token: string;
+        expiresAt?: string;
+      }>(endpoint, {
         method: 'POST',
         body: isAdminClaimNeeded
           ? { email: adminEmail || 'admin@buddyelder.local', name: adminName || 'Platform Administrator', passcode: adminPasscode }
           : { email: adminEmail || undefined, passcode: adminPasscode },
       });
+      console.debug('[Buddy Auth] TOKEN_RECEIVED_BY_FRONTEND', {
+        flow: 'admin',
+        hasToken: Boolean(res?.token),
+        hasUser: Boolean(res?.user?.id),
+        role: res?.user?.role ?? null,
+        hasExpiresAt: Boolean(res?.expiresAt),
+      });
+      if (!res?.user || !res?.settings || !res?.token) {
+        throw new ApiError(
+          'Admin sign-in succeeded without a valid session token from the server. Please try again.',
+          502,
+          'INVALID_AUTH_RESPONSE'
+        );
+      }
       setAuthData(res.user, res.settings, res.token);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Admin authentication failed.');

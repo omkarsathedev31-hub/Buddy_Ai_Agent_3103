@@ -20,6 +20,7 @@
     "preview": "vite preview",
     "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true});require('node:fs').rmSync('.vercel-api-check',{recursive:true,force:true})\"",
     "lint": "tsc --noEmit",
+    "lint:api": "tsc -p api/tsconfig.json --noEmit",
     "test": "node --test tests/gemini.test.ts tests/api.test.ts tests/vercel.test.ts",
     "cli:messaging": "tsx scripts/messaging-cli.ts",
     "diagnose:gemini": "tsx scripts/gemini-diagnose.ts"

@@ -166,8 +166,10 @@ Then verify in the browser:
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | `/api/*` returns HTTP 200 HTML (`index.html`) | Stale rewrite targeting `/api/index?__path=$1`, missing `api/` folder in repo, or Vercel **Root Directory** pointing to a subfolder | Confirm **Root Directory** is `./`, `api/index.ts` + `api/health.ts` + `vercel.json` are committed, redeploy with **Clear build cache**, and verify `/api` and `/api/health` appear under **Vercel -> Deployments -> Functions** |
+| `503 JWT_SECRET_MISSING` | `JWT_SECRET` is unset, placeholder, or shorter than 16 chars in Vercel env vars | Run `openssl rand -hex 32`, add as `JWT_SECRET` in **Vercel -> Settings -> Environment Variables** for both **Production** and **Preview**, then redeploy |
+| `401 SESSION_NOT_FOUND` (`jwt_invalid_signature`) | `JWT_SECRET` was changed/rotated or differs between Production and Preview | Ensure one permanent `JWT_SECRET` is saved across deployments, redeploy, and sign in again |
 | `503 DATABASE_NOT_PERSISTENT` | `DATABASE_URL` missing in Vercel env vars | Add Neon `DATABASE_URL` in Vercel Settings and redeploy |
 | `503 DATABASE_SCHEMA_MISSING` | Migrations haven't been run on Neon yet | Run `npm run db:migrate` with `DATABASE_URL` set |
 | `503 DATABASE_UNAVAILABLE` | Neon connection error / bad password / SSL issue | Copy the pooled `postgresql://...?sslmode=require` URL from Neon Console |
 | `429 AI_QUOTA_EXHAUSTED` | Gemini API quota limit reached | Check Gemini billing/quota; user messages remain saved and auth stays active |
-| `401` after page refresh | Missing `JWT_SECRET` across cold starts | Set a persistent 32+ byte `JWT_SECRET` in Vercel Settings and redeploy |
+| `401` after page refresh | Missing `JWT_SECRET` or cookies blocked | Verify `GET /api/health` shows `auth.jwtSecretConfigured: true` and `GET /api/auth/me` returns `200` after sign-in |

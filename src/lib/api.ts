@@ -58,6 +58,12 @@ export function setAuthToken(token: string | null): void {
     authGeneration += 1;
   }
   memoryAuthToken = normalized;
+  if (normalized && typeof console !== 'undefined' && typeof console.debug === 'function') {
+    console.debug('[Buddy Auth] TOKEN_PERSISTED', {
+      hasToken: true,
+      strategy: 'httponly-cookie+memory-bearer',
+    });
+  }
 }
 
 export function bumpAuthGeneration(): void {
@@ -71,9 +77,11 @@ export function setOnUnauthorizedHandler(handler: ((message: string) => void) | 
 export interface BackendHealthResponse {
   ok: boolean;
   status: 'ok' | 'degraded';
+  runtime?: string;
   uptimeSeconds?: number;
   nodeVersion?: string;
   ai?: { configured: boolean; model: string; fallbackModel?: string | null };
+  auth?: { jwtSecretConfigured: boolean; source: string; warning?: string | null };
   messaging?: { configured: boolean; number: string | null; error?: string | null };
   database?: { engine: string; durable: boolean; mode: string; warning?: string | null; ok?: boolean };
   adminSetup?: { hasEnvPasscode: boolean; hasClaimedPasscode: boolean; hasAdminUser: boolean };
