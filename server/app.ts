@@ -32,16 +32,15 @@ import {
   type AuthenticatedRequest,
   type RequestSessionResolution,
 } from './auth.ts';
-import { checkDatabaseHealth, DatabaseConfigError, getDatabaseStatus, getDb, runWithDb } from './db.ts';
-import { D1DbClient, type D1DatabaseLike } from './d1-db.ts';
+import { checkDatabaseHealth, DatabaseConfigError, getDatabaseStatus, getDb } from './db.ts';
+import { ensurePostgresSchema, isMissingRelationError } from './pg-schema.ts';
 import {
   getAdminPasscode,
   getRawEnvMessagingNumber,
   getRuntimeEnvSnapshot,
   getRuntimeEnvVar,
-  isWorkerRuntime,
+  isVercelRuntime,
   normalizePhoneWithCountryCode,
-  runWithRuntimeEnv,
 } from './env.ts';
 import { LESSONS_CATALOG } from './lessons.ts';
 import {
@@ -194,13 +193,12 @@ function matchesScopedWildcardOrigin(originUrl: URL, pattern: string): boolean {
   const [, proto, hostPattern] = match;
   if (originUrl.protocol !== `${proto}:` || !hostPattern.includes('*')) return false;
 
-  // Refuse overly broad wildcards like "*", "*.pages.dev", "*.workers.dev", "*.com"
+  // Refuse overly broad wildcards like "*", "*.vercel.app", "*.com"
   const wildcardRemoved = hostPattern.replace(/\*/g, '');
   const labels = wildcardRemoved.split('.').filter(Boolean);
   if (
     !wildcardRemoved ||
-    wildcardRemoved.startsWith('.pages.dev') ||
-    wildcardRemoved.startsWith('.workers.dev') ||
+    wildcardRemoved.startsWith('.vercel.app') ||
     labels.length < 3
   ) {
     return false;
@@ -231,13 +229,26 @@ export function isAllowedCorsOrigin(
   }
 
   if (requestHost && parsedOrigin.host.toLowerCase() === requestHost.toLowerCase()) {
-    return true;
+    const isLoopback =
+      parsedOrigin.hostname === 'localhost' ||
+      parsedOrigin.hostname === '127.0.0.1' ||
+      parsedOrigin.hostname === '[::1]' ||
+      parsedOrigin.hostname === '::1';
+    if (env.NODE_ENV !== 'production' || isLoopback || parsedOrigin.protocol === 'https:') {
+      return true;
+    }
+    return false;
   }
 
   const normalizedOrigin = parsedOrigin.origin.toLowerCase();
   const configuredOrigins = new Set<string>();
 
-  for (const single of [env.APP_URL, env.CF_PAGES_URL]) {
+  for (const single of [
+    env.APP_URL,
+    env.VERCEL_URL,
+    env.VERCEL_BRANCH_URL,
+    env.VERCEL_PROJECT_PRODUCTION_URL,
+  ]) {
     if (!single) continue;
     const norm = normalizeOriginEntry(single);
     if (norm) configuredOrigins.add(norm);
@@ -251,10 +262,6 @@ export function isAllowedCorsOrigin(
       'http://127.0.0.1:5173',
       'http://localhost:4173',
       'http://127.0.0.1:4173',
-      'http://localhost:8787',
-      'http://127.0.0.1:8787',
-      'http://localhost:8788',
-      'http://127.0.0.1:8788',
     ]) {
       configuredOrigins.add(devOrigin);
     }
@@ -331,6 +338,28 @@ export function createApiRouter(): WebRouter {
 
   router.use('/api', verifyCsrf);
 
+  // Non-destructive, single-flight PostgreSQL schema guard (instant no-op once verified)
+  router.use('/api', async (_req, _res, next) => {
+    let db;
+    try {
+      db = getDb();
+    } catch {
+      await next();
+      return;
+    }
+    if (db.engine === 'postgres') {
+      try {
+        await ensurePostgresSchema(db);
+      } catch (err) {
+        console.error(
+          '[Buddy PostgreSQL Auto-Migrate Error]',
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    }
+    await next();
+  });
+
   const authLimiter = createRateLimiter(60_000, 30, { limiterName: 'auth_limiter', keyByUser: false });
   const chatLimiter = createRateLimiter(60_000, 20, { limiterName: 'chat_limiter', keyByUser: true });
   const scamLimiter = createRateLimiter(60_000, 30, { limiterName: 'scam_limiter', keyByUser: true });
@@ -354,7 +383,7 @@ export function createApiRouter(): WebRouter {
       }
     }
 
-    const runtime = isWorkerRuntime() ? 'cloudflare-workers' : 'node';
+    const runtime = isVercelRuntime() ? 'vercel-serverless' : 'node';
     const uptimeSeconds =
       typeof process !== 'undefined' && typeof process.uptime === 'function'
         ? Math.floor(process.uptime())
@@ -367,7 +396,6 @@ export function createApiRouter(): WebRouter {
     res.status(dbOk ? 200 : 503).json({
       ok: dbOk,
       status: dbOk ? 'ok' : 'degraded',
-      workerRunning: isWorkerRuntime(),
       runtime,
       ...(uptimeSeconds !== undefined ? { uptimeSeconds } : {}),
       ...(nodeVersion ? { nodeVersion } : {}),
@@ -379,14 +407,14 @@ export function createApiRouter(): WebRouter {
       },
       database: {
         ...dbStatus,
-        d1BindingPresent: dbStatus.mode === 'cloudflare_d1',
+        configured: dbStatus.mode !== 'misconfigured',
         ok: dbOk,
       },
       adminSetup,
     });
   });
 
-  // Safe D1 / database connectivity & schema verification endpoint
+  // Safe database connectivity & schema verification endpoint (PostgreSQL & local SQLite)
   router.get('/api/health/db', async (_req, res) => {
     const startedAt = Date.now();
     const dbStatus = getDatabaseStatus();
@@ -415,14 +443,16 @@ export function createApiRouter(): WebRouter {
     ];
     try {
       const db = getDb();
-      const ping = await db.queryOne<{ ok?: number }>('SELECT 1 AS ok');
-      const connected = ping?.ok === 1;
+      const ping = await db.queryOne<{ ok?: number | string }>('SELECT 1 AS ok');
+      const connected = Number(ping?.ok) === 1;
       let existingTables = new Set<string>();
       if (connected) {
         try {
-          const rows = await db.queryAll<{ name: string }>(
-            `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`
-          );
+          const tableQuery =
+            db.engine === 'postgres'
+              ? `SELECT tablename AS name FROM pg_tables WHERE schemaname = 'public'`
+              : `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`;
+          const rows = await db.queryAll<{ name: string }>(tableQuery);
           existingTables = new Set(rows.map((r) => r.name));
         } catch {
           existingTables = new Set<string>();
@@ -445,7 +475,7 @@ export function createApiRouter(): WebRouter {
           : missingTables.length > 0
           ? {
               code: 'DATABASE_SCHEMA_MISSING',
-              error: `Database schema is missing table(s): ${missingTables.join(', ')}. Run "npx wrangler d1 migrations apply buddy-ai-agent-db --remote".`,
+              error: `Database schema is missing table(s): ${missingTables.join(', ')}. Run "npm run db:migrate" against your DATABASE_URL.`,
             }
           : {}),
       });
@@ -479,14 +509,17 @@ export function createApiRouter(): WebRouter {
       adminSetup = await hasAdminConfigured();
       resolution = await resolveSessionForRequest(req);
     } catch (err) {
+      const missingRel = isMissingRelationError(err);
       console.error('[Buddy Auth Session DB Error]', {
         endpoint: req.path,
         error: err instanceof Error ? err.message : String(err),
       });
       res.status(503).json({
         success: false,
-        code: 'DATABASE_ERROR',
-        error: 'Unable to check your session right now. Please try again in a moment.',
+        code: missingRel.missing ? 'DATABASE_SCHEMA_MISSING' : 'DATABASE_ERROR',
+        error: missingRel.missing
+          ? `Database table "${missingRel.table}" is missing. Apply PostgreSQL migrations with "npm run db:migrate".`
+          : 'Unable to check your session right now. Please try again in a moment.',
       });
       return;
     }
@@ -579,8 +612,9 @@ export function createApiRouter(): WebRouter {
       ...(selectedRole === 'senior'
         ? [
             {
-              sql: `INSERT OR IGNORE INTO messaging_onboarding (id, senior_id, setup_mode, senior_phone, status, verified_at, updated_at)
-                    VALUES (?, ?, 'self', ?, 'not_started', NULL, ?)`,
+              sql: `INSERT INTO messaging_onboarding (id, senior_id, setup_mode, senior_phone, status, verified_at, updated_at)
+                    VALUES (?, ?, 'self', ?, 'not_started', NULL, ?)
+                    ON CONFLICT (senior_id) DO NOTHING`,
               params: [crypto.randomUUID(), userId, cleanPhone, now],
             },
           ]
@@ -2291,7 +2325,7 @@ export function createApiRouter(): WebRouter {
       configError: msgConfig.error,
       source: msgConfig.source,
       onboarding: row,
-      cliAvailable: !isWorkerRuntime(),
+      cliAvailable: !isVercelRuntime(),
     });
   });
 
@@ -3133,17 +3167,44 @@ export function createApiRouter(): WebRouter {
       return;
     }
     const message = err instanceof Error ? err.message : 'Internal server error.';
-    const missingTableMatch = message.match(/no such table:\s*([a-z0-9_]+)/i);
-    if (missingTableMatch) {
+    const pgCode =
+      err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+        ? (err as { code: string }).code
+        : undefined;
+    const sqliteMissingMatch = message.match(/no such table:\s*([a-z0-9_]+)/i);
+    const pgMissingMatch = message.match(/relation\s+"?(?:public\.)?([a-z0-9_]+)"?\s+does not exist/i);
+    if (pgCode === '42P01' || sqliteMissingMatch || pgMissingMatch) {
+      const missingName = pgMissingMatch?.[1] || sqliteMissingMatch?.[1] || 'unknown';
       console.error('[Buddy Elder AI Schema Missing]', {
         endpoint: req.path,
-        table: missingTableMatch[1],
+        table: missingName,
       });
       if (!res.headersSent) {
         res.status(503).json({
           success: false,
           code: 'DATABASE_SCHEMA_MISSING',
-          error: `Database table "${missingTableMatch[1]}" is missing. Apply D1 migrations with "npx wrangler d1 migrations apply buddy-ai-agent-db --remote".`,
+          error: `Database table "${missingName}" is missing. Apply PostgreSQL migrations with "npm run db:migrate".`,
+        });
+      }
+      return;
+    }
+    if (
+      pgCode === 'ECONNREFUSED' ||
+      pgCode === 'ENOTFOUND' ||
+      pgCode === 'ETIMEDOUT' ||
+      pgCode === '28P01' ||
+      pgCode === '57P01' ||
+      pgCode === '53300'
+    ) {
+      console.error('[Buddy Elder AI Database Connection Error]', {
+        endpoint: req.path,
+        code: pgCode,
+      });
+      if (!res.headersSent) {
+        res.status(503).json({
+          success: false,
+          code: 'DATABASE_UNAVAILABLE',
+          error: 'Could not connect to the database right now. Verify DATABASE_URL and try again shortly.',
         });
       }
       return;
@@ -3165,85 +3226,11 @@ export function createApiRouter(): WebRouter {
   return router;
 }
 
-export interface WorkerExecutionContext {
-  waitUntil(promise: Promise<unknown>): void;
-  passThroughOnException(): void;
-}
+let sharedApiRouter: ReturnType<typeof createApiRouter> | null = null;
 
-export interface AssetsFetcher {
-  fetch(request: Request | string, init?: RequestInit): Promise<Response>;
-}
-
-export interface WorkerEnv {
-  DB?: D1DatabaseLike;
-  ASSETS?: AssetsFetcher;
-  GEMINI_API_KEY?: string;
-  GOOGLE_GEMINI_API_KEY?: string;
-  GEMINI_MODEL?: string;
-  GEMINI_FALLBACK_MODEL?: string;
-  JWT_SECRET?: string;
-  ADMIN_PASSCODE?: string;
-  APP_URL?: string;
-  ALLOWED_ORIGINS?: string;
-  CF_PAGES_URL?: string;
-  BUDDY_MESSAGING_NUMBER?: string;
-  GOOGLE_GEMINI_BASE_URL?: string;
-  NODE_ENV?: string;
-}
-
-let cachedWorkerRouter: ReturnType<typeof createApiRouter> | null = null;
-
-function getWorkerRouter() {
-  if (!cachedWorkerRouter) {
-    cachedWorkerRouter = createApiRouter();
+export function getSharedApiRouter(): ReturnType<typeof createApiRouter> {
+  if (!sharedApiRouter) {
+    sharedApiRouter = createApiRouter();
   }
-  return cachedWorkerRouter;
+  return sharedApiRouter;
 }
-
-export function createWorkerHandler() {
-  return {
-    async fetch(
-      request: Request,
-      env: WorkerEnv = {},
-      _ctx?: WorkerExecutionContext
-    ): Promise<Response> {
-      const url = new URL(request.url);
-      const isApiRequest = url.pathname === '/api' || url.pathname.startsWith('/api/');
-
-      if (!isApiRequest) {
-        if (env.ASSETS && typeof env.ASSETS.fetch === 'function') {
-          return env.ASSETS.fetch(request);
-        }
-        return new Response(
-          JSON.stringify({
-            success: false,
-            code: 'STATIC_ASSETS_NOT_BOUND',
-            error: 'Static assets binding (ASSETS) is not configured on this Worker.',
-          }),
-          {
-            status: 404,
-            headers: { 'Content-Type': 'application/json; charset=utf-8' },
-          }
-        );
-      }
-
-      const router = getWorkerRouter();
-      const runtimeEnv: Record<string, unknown> = {
-        NODE_ENV: 'production',
-        ...(env as Record<string, unknown>),
-      };
-
-      return runWithRuntimeEnv(runtimeEnv, async () => {
-        if (env.DB) {
-          const d1Client = new D1DbClient(env.DB);
-          return runWithDb(d1Client, () => router.handle(request));
-        }
-        return router.handle(request);
-      });
-    },
-  };
-}
-
-const workerHandler = createWorkerHandler();
-export default workerHandler;
-

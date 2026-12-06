@@ -6,10 +6,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getAiStatus, warmUpGeminiModelDiscovery } from './server/ai.ts';
 import { createApiRouter, getMessagingConfigStatus } from './server/app.ts';
-import { getDatabaseStatus, getDb } from './server/db.ts';
-import { getGeminiKeyInfo, isJwtSecretConfiguredInEnv, validateGeminiStartupConfig } from './server/env.ts';
+import { closeActiveDatabases, getDatabaseStatus, getDb } from './server/db.ts';
+import {
+  getGeminiKeyInfo,
+  isJwtSecretConfiguredInEnv,
+  validateGeminiStartupConfig,
+} from './server/env.ts';
 import { createApp, createNodeRequestListener } from './server/node-app.ts';
-import { closeDb, getDbPath } from './server/sqlite-db.ts';
+import { ensurePostgresSchema } from './server/pg-schema.ts';
+import { getDbPath } from './server/sqlite-db.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -79,7 +84,10 @@ async function startServer() {
 
   let dbReady = true;
   try {
-    getDb();
+    const activeDb = getDb();
+    if (activeDb.engine === 'postgres') {
+      await ensurePostgresSchema(activeDb);
+    }
   } catch (err) {
     dbReady = false;
     console.error(
@@ -116,25 +124,28 @@ async function startServer() {
     const dbStatus = getDatabaseStatus();
     const aiStatus = getAiStatus();
     const messagingStatus = await getMessagingConfigStatus().catch(() => ({ configured: false }));
-    let resolvedDbPath = 'unconfigured';
-    try {
-      resolvedDbPath = getDbPath();
-    } catch (err) {
-      console.error(
-        '[Buddy Elder AI Startup DB Config Error]',
-        err instanceof Error ? err.message : String(err)
-      );
+    let resolvedDbLocation = dbStatus.engine === 'postgres' ? 'DATABASE_URL (PostgreSQL)' : 'unconfigured';
+    if (dbStatus.engine === 'sqlite') {
+      try {
+        resolvedDbLocation = getDbPath();
+      } catch (err) {
+        console.error(
+          '[Buddy Elder AI Startup DB Config Error]',
+          err instanceof Error ? err.message : String(err)
+        );
+      }
     }
 
     console.log(
       `Buddy Elder AI server running on http://0.0.0.0:${PORT} (${isProd ? 'production' : 'development'})`,
       {
+        dbEngine: dbStatus.engine,
         dbMode: dbStatus.mode,
         dbReady,
         aiConfigured: aiStatus.configured,
         messagingConfigured: messagingStatus.configured,
         dbDurable: dbStatus.durable,
-        dbPath: resolvedDbPath,
+        dbLocation: resolvedDbLocation,
         aiKeySource: getGeminiKeyInfo().source,
       }
     );
@@ -176,15 +187,13 @@ async function startServer() {
     shuttingDown = true;
     console.log(`[Buddy Elder AI] Received ${signal}. Closing server and checkpointing database...`);
     const forceTimer = setTimeout(() => {
-      closeDb();
-      process.exit(1);
+      void closeActiveDatabases().finally(() => process.exit(1));
     }, 5000);
     forceTimer.unref();
 
     httpServer.close(() => {
       clearTimeout(forceTimer);
-      closeDb();
-      process.exit(0);
+      void closeActiveDatabases().finally(() => process.exit(0));
     });
   };
 
@@ -199,8 +208,7 @@ async function startServer() {
     } else {
       console.error('Buddy Elder AI server error:', err.message);
     }
-    closeDb();
-    process.exit(1);
+    void closeActiveDatabases().finally(() => process.exit(1));
   });
 }
 
@@ -208,6 +216,5 @@ export { createApp };
 
 startServer().catch((err) => {
   console.error('Failed to start server:', err instanceof Error ? err.message : err);
-  closeDb();
-  process.exit(1);
+  void closeActiveDatabases().finally(() => process.exit(1));
 });

@@ -1,5 +1,5 @@
--- Buddy Elder AI — Initial Cloudflare D1 / SQLite Schema
--- Compatible with Cloudflare D1 SQLite migrations (no top-level BEGIN/PRAGMA transaction wrappers)
+-- Buddy Elder AI — Initial PostgreSQL (Neon) Schema
+-- Idempotent and non-destructive: all 20 core tables are created before indexes.
 
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,

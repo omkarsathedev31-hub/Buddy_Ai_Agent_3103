@@ -1,8 +1,15 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { DatabaseConfigError, type DatabaseStatus, type DbClient } from './db-types.ts';
-import { isWorkerRuntime } from './env.ts';
+import { isVercelRuntime } from './env.ts';
+import { closePgPool, getDatabaseUrl, getPgDb, getPostgresDatabaseStatus } from './pg-db.ts';
 
-export { DatabaseConfigError, type DatabaseStatus, type DbClient, type DbRunResult, type DbStatementSpec } from './db-types.ts';
+export {
+  DatabaseConfigError,
+  type DatabaseStatus,
+  type DbClient,
+  type DbRunResult,
+  type DbStatementSpec,
+} from './db-types.ts';
 
 interface DefaultDbProvider {
   getDb: () => DbClient;
@@ -31,40 +38,72 @@ export function getDb(): DbClient {
   if (ctxDb) {
     return ctxDb;
   }
-  if (!isWorkerRuntime() && defaultProvider) {
+
+  // Always prefer Neon/PostgreSQL when DATABASE_URL (or POSTGRES_URL) is configured.
+  if (getDatabaseUrl()) {
+    return getPgDb();
+  }
+
+  // Never store persistent data on Vercel's ephemeral serverless filesystem.
+  if (isVercelRuntime()) {
+    throw new DatabaseConfigError(
+      'DATABASE_URL is not configured. Add your Neon PostgreSQL DATABASE_URL in Vercel Project Settings -> Environment Variables and redeploy.'
+    );
+  }
+
+  if (defaultProvider) {
     return defaultProvider.getDb();
   }
+
   throw new DatabaseConfigError(
-    'Database binding is not configured. Bind a Cloudflare D1 database as "DB" in wrangler.jsonc (or initialize the local SQLite provider in Node.js).'
+    'No database is configured. Set DATABASE_URL to your Neon PostgreSQL connection string (or use local SQLite in development).'
   );
 }
 
 export function getDatabaseStatus(): DatabaseStatus {
   const ctxDb = dbContextStore.getStore();
-  if (ctxDb?.engine === 'd1') {
+  if (ctxDb?.engine === 'postgres') {
     return {
-      engine: 'd1',
+      engine: 'postgres',
       durable: true,
-      mode: 'cloudflare_d1',
+      mode: 'postgres_pool',
       warning: null,
     };
   }
-  if (!isWorkerRuntime() && defaultProvider) {
+  if (ctxDb?.engine === 'sqlite') {
+    return {
+      engine: 'sqlite',
+      durable: true,
+      mode: 'local_disk',
+      warning: null,
+    };
+  }
+
+  if (getDatabaseUrl()) {
+    return getPostgresDatabaseStatus();
+  }
+
+  if (isVercelRuntime()) {
+    return getPostgresDatabaseStatus();
+  }
+
+  if (defaultProvider) {
     return defaultProvider.getDatabaseStatus();
   }
-  return {
-    engine: 'd1',
-    durable: false,
-    mode: 'misconfigured',
-    warning: 'Cloudflare D1 database binding "DB" is missing or uninitialized.',
-  };
+
+  return getPostgresDatabaseStatus();
 }
 
 export async function checkDatabaseHealth(): Promise<boolean> {
   try {
-    const row = await getDb().queryOne<{ ok?: number }>('SELECT 1 AS ok');
-    return row?.ok === 1;
+    const row = await getDb().queryOne<{ ok?: number | string }>('SELECT 1 AS ok');
+    return Number(row?.ok) === 1;
   } catch {
     return false;
   }
+}
+
+export async function closeActiveDatabases(): Promise<void> {
+  await closePgPool();
+  defaultProvider?.closeDb?.();
 }

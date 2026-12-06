@@ -567,23 +567,23 @@ test('End-to-end auth, RBAC, permissions, safety, lessons, reminders, messaging 
   }
 
   // 15. Strict Origin-Allowlist CORS headers & preflight verification
-  process.env.ALLOWED_ORIGINS = ' https://buddy-elder-ui.pages.dev/ , https://*.buddy-elder-ai.pages.dev ';
+  process.env.ALLOWED_ORIGINS = ' https://buddy-elder-ai.vercel.app/ , https://buddy-elder-ai-*.vercel.app ';
   try {
     const allowedPreflight = await fetch(`${baseUrl}/api/health`, {
       method: 'OPTIONS',
-      headers: { Origin: 'https://buddy-elder-ui.pages.dev' },
+      headers: { Origin: 'https://buddy-elder-ai.vercel.app' },
     });
     assert.equal(allowedPreflight.status, 204);
-    assert.equal(allowedPreflight.headers.get('access-control-allow-origin'), 'https://buddy-elder-ui.pages.dev');
+    assert.equal(allowedPreflight.headers.get('access-control-allow-origin'), 'https://buddy-elder-ai.vercel.app');
     assert.equal(allowedPreflight.headers.get('access-control-allow-credentials'), 'true');
     assert.ok(allowedPreflight.headers.get('access-control-allow-headers')?.includes('X-Requested-With'));
     assert.ok(allowedPreflight.headers.get('access-control-expose-headers')?.includes('Retry-After'));
 
-    // Scoped Cloudflare Pages preview origins must be allowed over HTTPS
+    // Scoped Vercel preview origins must be allowed over HTTPS
     for (const projectOrigin of [
-      'https://a1b2c3d4.buddy-elder-ai.pages.dev',
-      'https://feature-auth.buddy-elder-ai.pages.dev',
-      'https://buddy-elder-ui.pages.dev',
+      'https://buddy-elder-ai-a1b2c3d4.vercel.app',
+      'https://buddy-elder-ai-git-auth-team.vercel.app',
+      'https://buddy-elder-ai.vercel.app',
     ]) {
       const projectPreflight = await fetch(`${baseUrl}/api/auth/session`, {
         method: 'OPTIONS',
@@ -598,12 +598,12 @@ test('End-to-end auth, RBAC, permissions, safety, lessons, reminders, messaging 
       assert.equal(projectPreflight.headers.get('access-control-allow-credentials'), 'true');
     }
 
-    // Unrelated Pages/Worker origins, lookalikes, and non-HTTPS schemes must be rejected
+    // Unrelated Vercel origins, lookalikes, and non-HTTPS schemes must be rejected
     for (const badOrigin of [
-      'https://untrusted-site.pages.dev',
-      'https://evilbuddy-elder-ai.pages.dev',
-      'https://buddy-elder-ai-evil.pages.dev',
-      'http://a1b2c3d4.buddy-elder-ai.pages.dev',
+      'https://untrusted-site.vercel.app',
+      'https://evilbuddy-elder-ai.vercel.app',
+      'https://buddy-elder-ai.evil.com',
+      'http://buddy-elder-ai-a1b2c3d4.vercel.app',
     ]) {
       const unlistedCors = await fetch(`${baseUrl}/api/health`, {
         method: 'GET',
@@ -620,26 +620,26 @@ test('End-to-end auth, RBAC, permissions, safety, lessons, reminders, messaging 
       assert.equal(deniedPreflight.headers.get('access-control-allow-origin'), null);
     }
 
-    // Broad wildcards like *.pages.dev / *.workers.dev / * must never be honored, and production suppresses localhost origins
+    // Broad wildcards like *.vercel.app / * must never be honored, and production suppresses localhost origins
     const { isAllowedCorsOrigin } = await import('../server/app.ts');
     assert.equal(
-      isAllowedCorsOrigin('https://unrelated-app.pages.dev', 'buddy-elder-ai-api.om.workers.dev', {
-        ALLOWED_ORIGINS: 'https://*.pages.dev, https://*.workers.dev, *',
+      isAllowedCorsOrigin('https://unrelated-app.vercel.app', 'buddy-elder-ai.vercel.app', {
+        ALLOWED_ORIGINS: 'https://*.vercel.app, *',
         NODE_ENV: 'production',
       }),
       false
     );
     assert.equal(
-      isAllowedCorsOrigin('http://localhost:3000', 'buddy-elder-ai-api.om.workers.dev', {
+      isAllowedCorsOrigin('http://localhost:3000', 'buddy-elder-ai.vercel.app', {
         NODE_ENV: 'production',
       }),
       false
     );
     assert.equal(
-      isAllowedCorsOrigin('https://abc123.buddy-elder-ai.pages.dev', 'buddy-elder-ai-api.om.workers.dev', {
+      isAllowedCorsOrigin('https://buddy-elder-ai-abc123.vercel.app', 'buddy-elder-ai.vercel.app', {
         NODE_ENV: 'production',
-        APP_URL: 'https://buddy-elder-ai.pages.dev',
-        ALLOWED_ORIGINS: 'https://*.buddy-elder-ai.pages.dev',
+        APP_URL: 'https://buddy-elder-ai.vercel.app',
+        ALLOWED_ORIGINS: 'https://buddy-elder-ai-*.vercel.app',
       }),
       true
     );
@@ -678,59 +678,81 @@ test('End-to-end auth, RBAC, permissions, safety, lessons, reminders, messaging 
   assert.equal((dbStatusHealth.data.database as Record<string, unknown>).durable, true);
 });
 
-test('Cloudflare Worker fetch handler (server/worker.ts) handles routes cleanly and never returns HTML', async () => {
-  const { createWorkerHandler } = await import('../server/worker.ts');
-  const worker = createWorkerHandler();
+test('Vercel serverless handler (server/vercel-handler.ts) fails cleanly without DATABASE_URL and never returns HTML', async () => {
+  const { handleVercelRequest } = await import('../server/vercel-handler.ts');
+  const prevDbUrl = process.env.DATABASE_URL;
+  const prevPgUrl = process.env.POSTGRES_URL;
+  const prevNeonUrl = process.env.NEON_DATABASE_URL;
+  delete process.env.DATABASE_URL;
+  delete process.env.POSTGRES_URL;
+  delete process.env.NEON_DATABASE_URL;
 
-  // Without D1 binding, /api/health returns degraded JSON 503 and protected routes return DATABASE_NOT_PERSISTENT JSON 503
-  const missingDbHealth = await worker.fetch(new Request('https://api.example.workers.dev/api/health'), {});
-  assert.equal(missingDbHealth.status, 503);
-  assert.ok((missingDbHealth.headers.get('content-type') || '').includes('application/json'));
-  const missingDbHealthJson = (await missingDbHealth.json()) as {
-    ok: boolean;
-    status: string;
-    database: { engine: string; durable: boolean; mode: string; ok: boolean };
-  };
-  assert.equal(missingDbHealthJson.ok, false);
-  assert.equal(missingDbHealthJson.status, 'degraded');
-  assert.equal(missingDbHealthJson.database.engine, 'd1');
-  assert.equal(missingDbHealthJson.database.durable, false);
-  assert.equal(missingDbHealthJson.database.ok, false);
+  const srv = http.createServer((req, res) => {
+    void handleVercelRequest(req, res, {
+      env: { VERCEL: '1', NODE_ENV: 'production', DATABASE_URL: '' },
+    });
+  });
 
-  const missingDbSession = await worker.fetch(
-    new Request('https://api.example.workers.dev/api/auth/session'),
-    {}
-  );
-  assert.equal(missingDbSession.status, 503);
-  const missingDbSessionJson = (await missingDbSession.json()) as { code: string };
-  assert.equal(missingDbSessionJson.code, 'DATABASE_ERROR');
+  const vercelBase = await new Promise<string>((resolve) => {
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address() as { port: number };
+      resolve(`http://127.0.0.1:${addr.port}`);
+    });
+  });
 
-  const missingDbLogin = await worker.fetch(
-    new Request('https://api.example.workers.dev/api/auth/login', {
+  try {
+    // Without DATABASE_URL on Vercel, /api/health returns degraded JSON 503 and auth routes never write local SQLite
+    const missingDbHealth = await fetch(`${vercelBase}/api/index?__path=health`);
+    assert.equal(missingDbHealth.status, 503);
+    assert.ok((missingDbHealth.headers.get('content-type') || '').includes('application/json'));
+    const missingDbHealthJson = (await missingDbHealth.json()) as {
+      ok: boolean;
+      status: string;
+      runtime: string;
+      database: { engine: string; durable: boolean; mode: string; ok: boolean };
+    };
+    assert.equal(missingDbHealthJson.ok, false);
+    assert.equal(missingDbHealthJson.status, 'degraded');
+    assert.equal(missingDbHealthJson.runtime, 'vercel-serverless');
+    assert.equal(missingDbHealthJson.database.engine, 'postgres');
+    assert.equal(missingDbHealthJson.database.durable, false);
+    assert.equal(missingDbHealthJson.database.ok, false);
+
+    const missingDbSession = await fetch(`${vercelBase}/api/index?__path=auth/session`);
+    assert.equal(missingDbSession.status, 503);
+    const missingDbSessionJson = (await missingDbSession.json()) as { code: string };
+    assert.equal(missingDbSessionJson.code, 'DATABASE_ERROR');
+
+    const missingDbLogin = await fetch(`${vercelBase}/api/index?__path=auth/login`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'X-Requested-With': 'BuddyElderAI',
       },
       body: JSON.stringify({ email: 'user@example.com', password: 'password123' }),
-    }),
-    {}
-  );
-  assert.equal(missingDbLogin.status, 503);
-  const missingDbLoginJson = (await missingDbLogin.json()) as { code: string };
-  assert.equal(missingDbLoginJson.code, 'DATABASE_NOT_PERSISTENT');
+    });
+    assert.equal(missingDbLogin.status, 503);
+    const missingDbLoginJson = (await missingDbLogin.json()) as { code: string };
+    assert.equal(missingDbLoginJson.code, 'DATABASE_NOT_PERSISTENT');
 
-  const rootApiRes = await worker.fetch(new Request('https://api.example.workers.dev/api'), {});
-  assert.equal(rootApiRes.status, 404);
-  assert.ok((rootApiRes.headers.get('content-type') || '').includes('application/json'));
-  const rootApiBody = (await rootApiRes.json()) as Record<string, unknown>;
-  assert.equal(rootApiBody.code, 'NOT_FOUND');
+    const rootApiRes = await fetch(`${vercelBase}/api/index`);
+    assert.equal(rootApiRes.status, 404);
+    assert.ok((rootApiRes.headers.get('content-type') || '').includes('application/json'));
+    const rootApiBody = (await rootApiRes.json()) as Record<string, unknown>;
+    assert.equal(rootApiBody.code, 'NOT_FOUND');
 
-  const missingApiRes = await worker.fetch(new Request('https://api.example.workers.dev/api/does-not-exist'), {});
-  assert.equal(missingApiRes.status, 404);
-  assert.ok((missingApiRes.headers.get('content-type') || '').includes('application/json'));
-  const missingApiBody = (await missingApiRes.json()) as Record<string, unknown>;
-  assert.equal(missingApiBody.code, 'NOT_FOUND');
+    const missingApiRes = await fetch(`${vercelBase}/api/index?__path=does-not-exist`);
+    assert.equal(missingApiRes.status, 404);
+    assert.ok((missingApiRes.headers.get('content-type') || '').includes('application/json'));
+    const missingApiBody = (await missingApiRes.json()) as Record<string, unknown>;
+    assert.equal(missingApiBody.code, 'NOT_FOUND');
+  } finally {
+    srv.closeAllConnections?.();
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+    if (prevDbUrl !== undefined) process.env.DATABASE_URL = prevDbUrl;
+    if (prevPgUrl !== undefined) process.env.POSTGRES_URL = prevPgUrl;
+    if (prevNeonUrl !== undefined) process.env.NEON_DATABASE_URL = prevNeonUrl;
+  }
 });
 
 test('AI Buddy model payload parsing and Gemini error classification handle edge cases', async () => {
@@ -906,17 +928,17 @@ test('Scam detection falls back cleanly to heuristic_fallback when Gemini fails 
   }
 });
 
-test('resolveApiBase prevents localhost/self-origin loops on Cloudflare Pages, respects local dev proxy, avoids duplicate /api, and checkBackendHealth verifies JSON status', async () => {
+test('resolveApiBase uses same-origin /api on Vercel and custom domains, respects local dev proxy, avoids duplicate /api, and checkBackendHealth verifies JSON status', async () => {
   const { resolveApiBase, buildApiUrl, apiRequest, checkBackendHealth, ApiError } = await import('../src/lib/api.ts');
-  const pagesProdLoc = {
+  const vercelProdLoc = {
     protocol: 'https:',
-    hostname: 'buddy-elder-ai.pages.dev',
-    origin: 'https://buddy-elder-ai.pages.dev',
+    hostname: 'buddy-elder-ai.vercel.app',
+    origin: 'https://buddy-elder-ai.vercel.app',
   };
-  const pagesPreviewLoc = {
+  const vercelPreviewLoc = {
     protocol: 'https:',
-    hostname: 'a1b2c3d4.buddy-elder-ai.pages.dev',
-    origin: 'https://a1b2c3d4.buddy-elder-ai.pages.dev',
+    hostname: 'buddy-elder-ai-a1b2c3d4.vercel.app',
+    origin: 'https://buddy-elder-ai-a1b2c3d4.vercel.app',
   };
   const customUnifiedLoc = {
     protocol: 'https:',
@@ -933,56 +955,49 @@ test('resolveApiBase prevents localhost/self-origin loops on Cloudflare Pages, r
     hostname: 'ais-dev-2qxhk3go2y6jbo5wdgpa3t-670663735174.asia-northeast1.run.app',
     origin: 'https://ais-dev-2qxhk3go2y6jbo5wdgpa3t-670663735174.asia-northeast1.run.app',
   };
-  const workerApiUrl = 'https://buddy-elder-ai-api.om.workers.dev';
+  const externalApiUrl = 'https://api.buddyelder.com';
 
-  // Same-origin unified domains allow empty baseUrl
-  assert.equal(resolveApiBase('undefined', customUnifiedLoc, false).baseUrl, '');
-  assert.equal(resolveApiBase('/api', customUnifiedLoc, false).baseUrl, '');
+  // Unified Vercel and custom domains default cleanly to same-origin relative /api calls
+  assert.deepEqual(resolveApiBase('', vercelProdLoc, false), { baseUrl: '' });
+  assert.deepEqual(resolveApiBase('/api', vercelProdLoc, false), { baseUrl: '' });
+  assert.deepEqual(resolveApiBase('/api/', vercelPreviewLoc, false), { baseUrl: '' });
+  assert.deepEqual(resolveApiBase('undefined', vercelPreviewLoc, false), { baseUrl: '' });
+  assert.deepEqual(resolveApiBase('https://buddy-elder-ai.vercel.app', vercelProdLoc, false), { baseUrl: '' });
+  assert.deepEqual(resolveApiBase('undefined', customUnifiedLoc, false), { baseUrl: '' });
+  assert.deepEqual(resolveApiBase('/api', customUnifiedLoc, false), { baseUrl: '' });
 
-  // Cloudflare Pages without VITE_API_BASE_URL fails loudly with actionable configError
-  assert.equal(resolveApiBase('', pagesProdLoc, false).baseUrl, '');
-  assert.ok(resolveApiBase('', pagesProdLoc, false).configError?.includes('VITE_API_BASE_URL'));
-  assert.ok(resolveApiBase('undefined', pagesPreviewLoc, false).configError?.includes('Cloudflare Worker'));
+  // Placeholders still fail loudly with actionable configError
+  assert.ok(resolveApiBase('https://<your-project>.vercel.app', vercelProdLoc, false).configError?.includes('placeholder'));
+  assert.ok(resolveApiBase('https://your-backend.example.com', vercelProdLoc, false).configError?.includes('placeholder'));
 
-  // Cloudflare Pages pointing back to itself or ANY *.pages.dev frontend fails loudly with actionable configError
-  assert.ok(resolveApiBase('https://buddy-elder-ai.pages.dev', pagesProdLoc, false).configError?.includes('Cloudflare Pages'));
-  assert.ok(resolveApiBase('https://buddy-ai-agent.pages.dev', pagesPreviewLoc, false).configError?.includes('Cloudflare Pages'));
-  assert.ok(resolveApiBase('https://buddy-ai-agent-api.<your-subdomain>.workers.dev', pagesProdLoc, false).configError?.includes('placeholder'));
+  // Optional explicit external HTTPS backend URLs resolve cleanly
+  assert.equal(resolveApiBase(externalApiUrl, vercelProdLoc, false).baseUrl, externalApiUrl);
+  assert.equal(resolveApiBase(`${externalApiUrl}/api/`, vercelPreviewLoc, false).baseUrl, externalApiUrl);
+  assert.equal(resolveApiBase('api.buddyelder.com', vercelProdLoc, false).baseUrl, externalApiUrl);
+  assert.equal(resolveApiBase('api.buddyelder.com/api/', vercelProdLoc, false).baseUrl, externalApiUrl);
 
-  // Cloudflare Pages with Worker API URL resolves cleanly
-  assert.equal(resolveApiBase(workerApiUrl, pagesProdLoc, false).baseUrl, workerApiUrl);
-  assert.equal(resolveApiBase(`${workerApiUrl}/api/`, pagesPreviewLoc, false).baseUrl, workerApiUrl);
-
-  // Local dev (localhost:3000 / Vite proxy) always stays local in dev mode even if .env has remote URL
+  // Local dev (localhost:3000 / Vite proxy) stays local in dev mode even if .env has remote URL
   assert.equal(resolveApiBase('', localDevLoc, true).baseUrl, '');
-  assert.equal(resolveApiBase(workerApiUrl, localDevLoc, true).baseUrl, '');
-  assert.equal(resolveApiBase('http://localhost:3000', localDevLoc, true).baseUrl, 'http://localhost:3000');
+  assert.equal(resolveApiBase(externalApiUrl, localDevLoc, true).baseUrl, '');
+  assert.equal(resolveApiBase('http://localhost:3000', localDevLoc, true).baseUrl, '');
 
-  assert.equal(
-    resolveApiBase('buddy-elder-ai-api.om.workers.dev', pagesProdLoc, false).baseUrl,
-    workerApiUrl
-  );
-  assert.equal(
-    resolveApiBase('buddy-elder-ai-api.om.workers.dev/api/', pagesProdLoc, false).baseUrl,
-    workerApiUrl
-  );
-  assert.equal(resolveApiBase(workerApiUrl, aiStudioPreviewLoc, false).baseUrl, '');
-  assert.equal(resolveApiBase('http://localhost:3000', pagesProdLoc, false).baseUrl, '');
-  assert.ok(resolveApiBase('http://localhost:3000', pagesProdLoc, false).configError);
-  assert.equal(resolveApiBase('https://api.buddyelder.com/api/', pagesProdLoc, false).baseUrl, 'https://api.buddyelder.com');
-  assert.ok(resolveApiBase('not-a-url', pagesProdLoc, false).configError);
-  assert.ok(resolveApiBase('http://api.buddyelder.com', pagesProdLoc, false).configError);
+  assert.equal(resolveApiBase(externalApiUrl, aiStudioPreviewLoc, false).baseUrl, '');
+  assert.equal(resolveApiBase('http://localhost:3000', vercelProdLoc, false).baseUrl, '');
+  assert.ok(resolveApiBase('http://localhost:3000', vercelProdLoc, false).configError);
+  assert.ok(resolveApiBase('not-a-url', vercelProdLoc, false).configError);
+  assert.ok(resolveApiBase('http://api.buddyelder.com', vercelProdLoc, false).configError);
 
   // buildApiUrl never duplicates /api
   assert.equal(
-    buildApiUrl(`${workerApiUrl}/api/`, '/api/ai/conversations/123/messages'),
-    `${workerApiUrl}/api/ai/conversations/123/messages`
+    buildApiUrl(`${externalApiUrl}/api/`, '/api/ai/conversations/123/messages'),
+    `${externalApiUrl}/api/ai/conversations/123/messages`
   );
   assert.equal(
-    buildApiUrl(workerApiUrl, '/api/api/ai/conversations/123/messages'),
-    `${workerApiUrl}/api/ai/conversations/123/messages`
+    buildApiUrl(externalApiUrl, '/api/api/ai/conversations/123/messages'),
+    `${externalApiUrl}/api/ai/conversations/123/messages`
   );
   assert.equal(buildApiUrl('', 'api/health'), '/api/health');
+  assert.equal(buildApiUrl('/api', '/api/auth/login'), '/api/auth/login');
 
   const originalFetch = globalThis.fetch;
   try {
@@ -1018,7 +1033,7 @@ test('resolveApiBase prevents localhost/self-origin loops on Cloudflare Pages, r
         err instanceof ApiError &&
         err.status === 405 &&
         err.code === 'METHOD_NOT_ALLOWED' &&
-        err.message.includes('Cloudflare Worker')
+        err.message.includes('Vercel serverless function')
     );
 
     globalThis.fetch = (async () =>
@@ -1303,14 +1318,14 @@ test('Sessions and user data persist across server restarts, enforce expiry/inva
     assert.ok(localSetCookie.includes('SameSite=Lax'));
     assert.equal(localSetCookie.includes('Secure'), false);
 
-    // Simulated HTTPS reverse proxy login (e.g. Cloudflare edge TLS)
+    // Simulated HTTPS reverse proxy login (e.g. Vercel edge TLS)
     const httpsLogin = await fetch(`${url1}/api/auth/login`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'X-Requested-With': 'BuddyElderAI',
         'X-Forwarded-Proto': 'https',
-        'X-Forwarded-Host': 'buddy-elder-ai-api.om.workers.dev',
+        'X-Forwarded-Host': 'buddy-elder-ai.vercel.app',
       },
       body: JSON.stringify({ email: 'meera@example.com', password: 'password123' }),
     });
@@ -1421,8 +1436,8 @@ test('Sessions and user data persist across server restarts, enforce expiry/inva
 
 test('Auth lifecycle handles stale Bearer/duplicate cookie fallback, cross-origin no-store headers, idempotent logout, and re-login', async () => {
   const prevAllowed = process.env.ALLOWED_ORIGINS;
-  process.env.ALLOWED_ORIGINS = 'https://buddy-elder-ai.pages.dev,https://*.buddy-elder-ai.pages.dev';
-  const pagesOrigin = 'https://preview99.buddy-elder-ai.pages.dev';
+  process.env.ALLOWED_ORIGINS = 'https://buddy-elder-ai.vercel.app,https://buddy-elder-ai-*.vercel.app';
+  const pagesOrigin = 'https://buddy-elder-ai-preview99.vercel.app';
   const email = `auth_cycle_${Date.now()}@example.com`;
 
   try {
@@ -1751,55 +1766,57 @@ test('JWT signing, verification, tampered/expired rejection, browser-refresh Bea
   assert.equal(remainingExpired?.cnt, 0);
 });
 
-test('Cloudflare Pages preview CORS, frontend VITE_API_BASE_URL resolution, and non-crashing boot without DB config', async () => {
+test('Vercel preview CORS, frontend same-origin API resolution, and non-crashing boot without DB config', async () => {
   const { isAllowedCorsOrigin } = await import('../server/app.ts');
   const { resolveApiBase } = await import('../src/lib/api.ts');
 
-  const workerHost = 'buddy-elder-ai-api.om.workers.dev';
+  const vercelHost = 'buddy-elder-ai.vercel.app';
   const env = {
     NODE_ENV: 'production',
-    APP_URL: 'https://buddy-elder-ai.pages.dev',
-    ALLOWED_ORIGINS: 'https://buddy-elder-ai.pages.dev, https://*.buddy-elder-ai.pages.dev',
+    APP_URL: 'https://buddy-elder-ai.vercel.app',
+    VERCEL_URL: 'buddy-elder-ai-ab12cd34.vercel.app',
+    ALLOWED_ORIGINS: 'https://buddy-elder-ai.vercel.app, https://buddy-elder-ai-*.vercel.app',
   };
 
-  // 1. Exact production and scoped preview Cloudflare Pages origins match securely over HTTPS only
+  // 1. Exact production, VERCEL_URL, and scoped preview Vercel origins match securely over HTTPS only
   for (const allowed of [
-    'https://buddy-elder-ai.pages.dev',
-    'https://ab12cd34.buddy-elder-ai.pages.dev',
-    'https://release-v2.buddy-elder-ai.pages.dev',
+    'https://buddy-elder-ai.vercel.app',
+    'https://buddy-elder-ai-ab12cd34.vercel.app',
+    'https://buddy-elder-ai-release-v2.vercel.app',
   ]) {
-    assert.equal(isAllowedCorsOrigin(allowed, workerHost, env), true, `Expected ${allowed} to be allowed`);
+    assert.equal(isAllowedCorsOrigin(allowed, vercelHost, env), true, `Expected ${allowed} to be allowed`);
   }
 
   for (const rejected of [
-    'http://buddy-elder-ai.pages.dev',
-    'https://buddy-elder-ai-evil.pages.dev',
-    'https://evil.pages.dev',
+    'http://buddy-elder-ai.vercel.app',
+    'https://evil-buddy-elder-ai.vercel.app',
+    'https://evil.vercel.app',
     'https://evil.com',
   ]) {
     assert.equal(
-      isAllowedCorsOrigin(rejected, workerHost, {
+      isAllowedCorsOrigin(rejected, vercelHost, {
         NODE_ENV: 'production',
-        ALLOWED_ORIGINS: '* ; https://buddy-elder-ai.pages.dev ; https://*.pages.dev',
+        ALLOWED_ORIGINS: '* ; https://buddy-elder-ai.vercel.app ; https://*.vercel.app',
       }),
       false,
       `Expected ${rejected} to be rejected`
     );
   }
 
-  // 2. Frontend resolveApiBase accepts Cloudflare Worker HTTPS URL from Cloudflare Pages preview
+  // 2. Frontend resolveApiBase uses same-origin /api by default on Vercel previews
   const previewLoc = {
     protocol: 'https:',
-    hostname: 'ab12cd34.buddy-elder-ai.pages.dev',
-    origin: 'https://ab12cd34.buddy-elder-ai.pages.dev',
+    hostname: 'buddy-elder-ai-ab12cd34.vercel.app',
+    origin: 'https://buddy-elder-ai-ab12cd34.vercel.app',
   };
-  assert.deepEqual(resolveApiBase('https://buddy-elder-ai-api.om.workers.dev', previewLoc, false), {
-    baseUrl: 'https://buddy-elder-ai-api.om.workers.dev',
+  assert.deepEqual(resolveApiBase('', previewLoc, false), { baseUrl: '' });
+  assert.deepEqual(resolveApiBase('/api', previewLoc, false), { baseUrl: '' });
+  assert.deepEqual(resolveApiBase('https://api.buddyelder.com', previewLoc, false), {
+    baseUrl: 'https://api.buddyelder.com',
   });
-  assert.deepEqual(resolveApiBase('https://buddy-elder-ai-api.om.workers.dev/', previewLoc, false), {
-    baseUrl: 'https://buddy-elder-ai-api.om.workers.dev',
+  assert.deepEqual(resolveApiBase('https://api.buddyelder.com/', previewLoc, false), {
+    baseUrl: 'https://api.buddyelder.com',
   });
-  assert.ok(resolveApiBase('', previewLoc, false).configError?.includes('VITE_API_BASE_URL'));
 
   // 3. Node server boot with misconfigured DB (:memory: in production) binds HTTP, serves CORS, and returns JSON 503
   const prevNodeEnv = process.env.NODE_ENV;
@@ -1822,30 +1839,30 @@ test('Cloudflare Pages preview CORS, frontend VITE_API_BASE_URL resolution, and 
     });
 
     const prevAllowed = process.env.ALLOWED_ORIGINS;
-    process.env.ALLOWED_ORIGINS = 'https://*.buddy-elder-ai.pages.dev';
+    process.env.ALLOWED_ORIGINS = 'https://buddy-elder-ai-*.vercel.app';
     try {
       const preflightRes = await fetch(`${srvUrl}/api/health`, {
         method: 'OPTIONS',
         headers: {
-          Origin: 'https://ab12cd34.buddy-elder-ai.pages.dev',
+          Origin: 'https://buddy-elder-ai-ab12cd34.vercel.app',
           'Access-Control-Request-Method': 'GET',
         },
       });
       assert.equal(preflightRes.status, 204);
       assert.equal(
         preflightRes.headers.get('access-control-allow-origin'),
-        'https://ab12cd34.buddy-elder-ai.pages.dev'
+        'https://buddy-elder-ai-ab12cd34.vercel.app'
       );
       assert.equal(preflightRes.headers.get('access-control-allow-credentials'), 'true');
 
       const healthRes = await fetch(`${srvUrl}/api/health`, {
-        headers: { Origin: 'https://ab12cd34.buddy-elder-ai.pages.dev' },
+        headers: { Origin: 'https://buddy-elder-ai-ab12cd34.vercel.app' },
       });
       assert.equal(healthRes.status, 503);
       assert.ok((healthRes.headers.get('content-type') || '').includes('application/json'));
       assert.equal(
         healthRes.headers.get('access-control-allow-origin'),
-        'https://ab12cd34.buddy-elder-ai.pages.dev'
+        'https://buddy-elder-ai-ab12cd34.vercel.app'
       );
       const healthBody = (await healthRes.json()) as {
         ok: boolean;
@@ -1858,7 +1875,7 @@ test('Cloudflare Pages preview CORS, frontend VITE_API_BASE_URL resolution, and 
       assert.equal(healthBody.database.ok, false);
 
       const sessionRes = await fetch(`${srvUrl}/api/auth/session`, {
-        headers: { Origin: 'https://ab12cd34.buddy-elder-ai.pages.dev' },
+        headers: { Origin: 'https://buddy-elder-ai-ab12cd34.vercel.app' },
       });
       assert.equal(sessionRes.status, 503);
       assert.ok((sessionRes.headers.get('content-type') || '').includes('application/json'));

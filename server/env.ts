@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 
-export type EnvValueSource = 'process' | '.env.local' | '.env' | 'cloudflare';
+export type EnvValueSource = 'process' | '.env.local' | '.env' | 'vercel';
 
 export interface EnvLoadReport {
   directory: string;
@@ -20,6 +20,7 @@ const PLACEHOLDER_VALUES = new Set([
   'your-strong-admin-passcode',
   'your-messaging-number-with-country-code',
   '+<country_code><number>',
+  'postgresql://user:password@ep-example.us-east-2.aws.neon.tech/neondb?sslmode=require',
   'change-me',
 ]);
 
@@ -37,8 +38,12 @@ export function runWithRuntimeEnv<T>(env: Record<string, unknown>, fn: () => Pro
   return envContextStore.run(env, fn);
 }
 
-export function isWorkerRuntime(): boolean {
-  return envContextStore.getStore() !== undefined;
+export function isVercelRuntime(): boolean {
+  const ctx = envContextStore.getStore();
+  if (ctx && typeof ctx.VERCEL === 'string') {
+    return ctx.VERCEL === '1' || ctx.VERCEL.toLowerCase() === 'true';
+  }
+  return typeof process !== 'undefined' && (process.env?.VERCEL === '1' || process.env?.VERCEL === 'true');
 }
 
 export function getRuntimeEnvVar(name: string): string | undefined {
@@ -76,9 +81,9 @@ export function setEnvLoadReport(report: EnvLoadReport): void {
 }
 
 export function getEnvLoadReport(): EnvLoadReport {
-  if (isWorkerRuntime()) {
+  if (isVercelRuntime()) {
     return {
-      directory: 'cloudflare-worker',
+      directory: 'vercel-serverless',
       filesRead: [],
       overridden: [],
       conflicts: [],
@@ -169,8 +174,8 @@ export function getGeminiKeyInfo(): GeminiKeyInfo {
     formatIssue = `${varName} is unusually short; it may have been truncated when pasted.`;
   }
 
-  const source: EnvValueSource = isWorkerRuntime()
-    ? 'cloudflare'
+  const source: EnvValueSource = isVercelRuntime()
+    ? 'vercel'
     : lastEnvReport.sources[varName] ?? 'process';
 
   return {
@@ -201,11 +206,11 @@ export function validateGeminiStartupConfig(): GeminiStartupValidation {
       valid: false,
       varName: null,
       source: 'none',
-      message: isWorkerRuntime()
-        ? 'GEMINI_API_KEY is not configured in Cloudflare Worker secrets. Run "npx wrangler secret put GEMINI_API_KEY".'
+      message: isVercelRuntime()
+        ? 'GEMINI_API_KEY is not configured in Vercel Project Settings -> Environment Variables.'
         : `GEMINI_API_KEY was not found (or is still a placeholder) in process.env or .env files ` +
           `(checked ${envReport.directory || process.cwd()}; files found: ${envReport.filesRead.join(', ') || 'none'}). ` +
-          `Set GEMINI_API_KEY in Cloudflare Worker secrets or .env and restart the server.`,
+          `Set GEMINI_API_KEY in Vercel Environment Variables or .env and restart the server.`,
     };
   }
   if (info.formatIssue) {

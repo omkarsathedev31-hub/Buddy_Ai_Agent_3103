@@ -8,7 +8,7 @@ export interface DbRunResult {
 }
 
 export interface DbClient {
-  readonly engine: 'sqlite' | 'd1';
+  readonly engine: 'postgres' | 'sqlite';
   queryOne<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T | undefined>;
   queryAll<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>;
   execute(sql: string, params?: unknown[]): Promise<DbRunResult>;
@@ -16,9 +16,9 @@ export interface DbClient {
 }
 
 export interface DatabaseStatus {
-  engine: 'sqlite' | 'd1';
+  engine: 'postgres' | 'sqlite';
   durable: boolean;
-  mode: 'memory' | 'custom_path' | 'local_disk' | 'cloudflare_d1' | 'misconfigured';
+  mode: 'postgres_pool' | 'memory' | 'custom_path' | 'local_disk' | 'misconfigured';
   warning: string | null;
 }
 

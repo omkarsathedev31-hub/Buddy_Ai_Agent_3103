@@ -231,7 +231,8 @@ export class WebRouter {
     const protocol: 'http' | 'https' =
       forwardedProto === 'https' || url.protocol === 'https:' ? 'https' : 'http';
     const ip =
-      headers['cf-connecting-ip'] ||
+      headers['x-vercel-forwarded-for']?.split(',')[0]?.trim() ||
+      headers['x-real-ip']?.trim() ||
       headers['x-forwarded-for']?.split(',')[0]?.trim() ||
       remoteAddress ||
       'unknown';

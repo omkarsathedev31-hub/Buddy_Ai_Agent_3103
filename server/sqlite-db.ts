@@ -34,7 +34,7 @@ export function validateDatabaseConfiguration(): void {
   const rawCustom = process.env.BUDDY_DB_PATH?.trim();
   if (isProductionDeployment() && rawCustom === ':memory:') {
     throw new DatabaseConfigError(
-      'In-memory SQLite (:memory:) cannot be used in production. Set BUDDY_DB_PATH to a persistent disk path (for example data/buddy-elder.db) or deploy to Cloudflare Workers with D1.'
+      'In-memory SQLite (:memory:) cannot be used in production. Set DATABASE_URL to your Neon PostgreSQL connection string (or use a persistent disk path locally).'
     );
   }
 }

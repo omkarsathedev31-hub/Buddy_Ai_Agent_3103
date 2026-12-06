@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { PublicUser, UserRole, UserSettings } from '../shared/types.ts';
 import { getDb } from './db.ts';
 import { getAdminPasscode, getJwtSecret, getRuntimeEnvVar } from './env.ts';
+import { isMissingRelationError } from './pg-schema.ts';
 import type { RouteNext, RouterRequest, RouterResponse } from './router.ts';
 
 export const SESSION_COOKIE_NAME = 'buddy_session';
@@ -180,11 +181,6 @@ export function isHttpsRequest(req: RouterRequest): boolean {
     const firstProto = rawForwardedProto.split(',')[0].trim().toLowerCase();
     if (firstProto === 'https') return true;
     if (firstProto === 'http') return false;
-  }
-
-  const cfVisitor = req.headers['cf-visitor'];
-  if (typeof cfVisitor === 'string' && cfVisitor.includes('"https"')) {
-    return true;
   }
 
   if (req.secure || req.protocol === 'https') return true;
@@ -473,14 +469,17 @@ export async function requireAuth(req: AuthenticatedRequest, res: RouterResponse
   try {
     resolution = await resolveSessionForRequest(req);
   } catch (err) {
+    const missingRel = isMissingRelationError(err);
     console.error('[Buddy Auth DB Error]', {
       endpoint: req.path,
       error: err instanceof Error ? err.message : String(err),
     });
     res.status(503).json({
       success: false,
-      code: 'DATABASE_ERROR',
-      error: 'Unable to verify your session right now. Please try again in a moment.',
+      code: missingRel.missing ? 'DATABASE_SCHEMA_MISSING' : 'DATABASE_ERROR',
+      error: missingRel.missing
+        ? `Database table "${missingRel.table}" is missing. Apply PostgreSQL migrations with "npm run db:migrate".`
+        : 'Unable to verify your session right now. Please try again in a moment.',
     });
     return;
   }

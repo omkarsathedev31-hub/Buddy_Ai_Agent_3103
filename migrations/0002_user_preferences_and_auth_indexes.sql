@@ -1,5 +1,5 @@
--- Buddy AI Agent — Additive Migration 0002: user_preferences & Auth/Query Indexes
--- Non-destructive and Cloudflare D1 compatible (no BEGIN/COMMIT/PRAGMA, no DROP/DELETE).
+-- Buddy Elder AI — Additive Migration 0002: user_preferences & Auth/Query Indexes
+-- Non-destructive, repeatable, and PostgreSQL (Neon) compatible (no DROP/DELETE).
 
 CREATE TABLE IF NOT EXISTS user_preferences (
   id TEXT PRIMARY KEY,
@@ -7,8 +7,8 @@ CREATE TABLE IF NOT EXISTS user_preferences (
   preference_key TEXT NOT NULL,
   preference_value TEXT NOT NULL,
   category TEXT NOT NULL DEFAULT 'general',
-  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  created_at TEXT NOT NULL DEFAULT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+  updated_at TEXT NOT NULL DEFAULT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
   UNIQUE(user_id, preference_key)
 );
 

@@ -1,6 +1,6 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type { RiskLevel, SupportedLanguage } from '../shared/types.ts';
-import { getGeminiApiKey, getGeminiKeyInfo, getRuntimeEnvVar, isWorkerRuntime } from './env.ts';
+import { getGeminiApiKey, getGeminiKeyInfo, getRuntimeEnvVar, isVercelRuntime } from './env.ts';
 
 export const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
 export const DEFAULT_GEMINI_FALLBACK_MODEL = 'gemini-2.5-flash-lite';
@@ -1531,7 +1531,7 @@ export async function analyzeScamContent(params: {
   const cacheScope = getAiCacheScope();
   const candidateModels = [...buildEffectiveCandidateModels(cacheScope)];
   const attemptedScamModels = new Set<string>();
-  const scamAiTimeoutMs = isWorkerRuntime() ? 8000 : 10000;
+  const scamAiTimeoutMs = isVercelRuntime() ? 8000 : 10000;
   let lastClassified: AiServiceError | null = null;
   let discoveredExpanded = false;
 

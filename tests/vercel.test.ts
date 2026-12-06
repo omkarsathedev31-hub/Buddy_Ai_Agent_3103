@@ -1,0 +1,975 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { PGlite } from '@electric-sql/pglite';
+import {
+  PgDbClient,
+  buildPgPoolConfig,
+  convertPlaceholdersToPg,
+  testPostgresConnection,
+  type PgPoolLike,
+} from '../server/pg-db.ts';
+import { handleVercelRequest, resolveVercelApiUrl, type VercelIncomingRequest } from '../server/vercel-handler.ts';
+import { REQUIRED_TABLES, runPostgresMigrations } from '../scripts/migrate-postgres.ts';
+import {
+  collectSqliteTableCounts,
+  exportSqliteToPostgresSql,
+  importSqliteIntoPostgres,
+} from '../scripts/migrate-sqlite-to-postgres.ts';
+import { closeDb, getSqliteClient } from '../server/sqlite-db.ts';
+import { hashPassword, hashToken, signAuthJwt } from '../server/auth.ts';
+import { runWithRuntimeEnv } from '../server/env.ts';
+
+function createPglitePoolAdapter(pglite: PGlite): PgPoolLike {
+  return {
+    async query<T = Record<string, unknown>>(sql: string, params?: unknown[]) {
+      const res = await pglite.query<T>(sql, params);
+      return {
+        rows: res.rows,
+        rowCount: res.affectedRows ?? res.rows.length,
+        affectedRows: res.affectedRows ?? null,
+      };
+    },
+  };
+}
+
+async function startVercelTestServer(
+  db: PgDbClient,
+  envOverrides: Record<string, unknown> = {}
+): Promise<{ server: http.Server; baseUrl: string }> {
+  const server = http.createServer((req, res) => {
+    void handleVercelRequest(req as VercelIncomingRequest, res, {
+      db,
+      env: {
+        NODE_ENV: 'production',
+        VERCEL: '1',
+        JWT_SECRET: 'vercel-test-jwt-secret-key-at-least-32-chars!!',
+        APP_URL: 'https://buddy-elder-ai.vercel.app',
+        VERCEL_URL: 'buddy-elder-ai-preview.vercel.app',
+        ALLOWED_ORIGINS: 'https://buddy-elder-ai-*.vercel.app',
+        ...envOverrides,
+      },
+    });
+  });
+
+  const baseUrl = await new Promise<string>((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address() as { port: number };
+      resolve(`http://127.0.0.1:${addr.port}`);
+    });
+  });
+
+  return { server, baseUrl };
+}
+
+test('vercel.json is valid and routes /api/* to /api (api/index.ts), exposes api/health.ts, and never intercepts /api with SPA fallback', () => {
+  const raw = fs.readFileSync(path.resolve(process.cwd(), 'vercel.json'), 'utf8');
+  const cfg = JSON.parse(raw) as {
+    framework?: string;
+    buildCommand?: string;
+    outputDirectory?: string;
+    functions?: Record<string, { maxDuration?: number }>;
+    rewrites?: Array<{ source: string; destination: string }>;
+    headers?: Array<{ source: string; headers: Array<{ key: string; value: string }> }>;
+  };
+
+  assert.equal(cfg.framework, 'vite');
+  assert.equal(cfg.buildCommand, 'npm run build');
+  assert.equal(cfg.outputDirectory, 'dist');
+  assert.ok(cfg.functions?.['api/index.ts']);
+  assert.ok(cfg.functions?.['api/health.ts']);
+  assert.ok(fs.existsSync(path.resolve(process.cwd(), 'api/index.ts')));
+  assert.ok(fs.existsSync(path.resolve(process.cwd(), 'api/health.ts')));
+
+  const rewrites = cfg.rewrites ?? [];
+  assert.equal(rewrites.length, 2, 'Expected exactly 2 clean, loop-free rewrites');
+  assert.deepEqual(rewrites[0], { source: '/api/(.*)', destination: '/api' });
+  assert.deepEqual(rewrites[1], { source: '/((?!api(?:/|$)).*)', destination: '/index.html' });
+
+  const apiRegex = new RegExp(`^${rewrites[0].source}$`);
+  const spaRegex = new RegExp(`^${rewrites[1].source}$`);
+
+  // API subpaths match the API rewrite (never SPA fallback) and /api itself does not loop
+  assert.equal(apiRegex.test('/api'), false);
+  assert.equal(spaRegex.test('/api'), false);
+  for (const apiPath of [
+    '/api/',
+    '/api/health',
+    '/api/health/db',
+    '/api/ai/conversations',
+    '/api/ai/conversations/123/messages',
+    '/api/does-not-exist',
+  ]) {
+    assert.equal(apiRegex.test(apiPath), true, `Expected API rewrite to match ${apiPath}`);
+    assert.equal(spaRegex.test(apiPath), false, `SPA fallback must NOT match ${apiPath}`);
+  }
+
+  // Frontend SPA routes (including /api-docs) fall back to /index.html
+  for (const spaPath of ['/', '/dashboard', '/senior/chat', '/api-docs']) {
+    assert.equal(apiRegex.test(spaPath), false, `API rewrite must NOT match ${spaPath}`);
+    assert.equal(spaRegex.test(spaPath), true, `Expected SPA fallback to match ${spaPath}`);
+  }
+
+  // API responses must carry Cache-Control: no-store
+  const apiHeaders = cfg.headers?.find((h) => h.source === '/api/(.*)')?.headers ?? [];
+  assert.ok(
+    apiHeaders.some((h) => h.key.toLowerCase() === 'cache-control' && h.value.includes('no-store')),
+    'Expected Cache-Control: no-store on /api/(.*)'
+  );
+  const apiRootHeaders = cfg.headers?.find((h) => h.source === '/api')?.headers ?? [];
+  assert.ok(
+    apiRootHeaders.some((h) => h.key.toLowerCase() === 'cache-control' && h.value.includes('no-store')),
+    'Expected Cache-Control: no-store on /api'
+  );
+});
+
+test('convertPlaceholdersToPg lexer converts only unquoted ? placeholders and preserves literals/comments/dollar-quotes', () => {
+  assert.equal(
+    convertPlaceholdersToPg(`SELECT * FROM users WHERE email = ? AND role = ?`),
+    `SELECT * FROM users WHERE email = $1 AND role = $2`
+  );
+  assert.equal(
+    convertPlaceholdersToPg(
+      `SELECT 'what?''s up?' AS q, "col?name" FROM messages WHERE content != '?' AND id = ? -- trailing ? comment\n/* block ? comment */ AND user_id = ? AND body = $tag$hello ? world$tag$`
+    ),
+    `SELECT 'what?''s up?' AS q, "col?name" FROM messages WHERE content != '?' AND id = $1 -- trailing ? comment\n/* block ? comment */ AND user_id = $2 AND body = $tag$hello ? world$tag$`
+  );
+});
+
+test('buildPgPoolConfig configures SSL for Neon/remote PostgreSQL and disables it only for local or sslmode=disable', () => {
+  const neonCfg = buildPgPoolConfig(
+    'postgresql://user:pass@ep-cool-forest-123456-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require'
+  );
+  assert.deepEqual(neonCfg.ssl, { rejectUnauthorized: true });
+  assert.equal(neonCfg.allowExitOnIdle, true);
+
+  const localCfg = buildPgPoolConfig('postgresql://postgres:postgres@localhost:5432/buddy');
+  assert.equal(localCfg.ssl, undefined);
+
+  const disabledCfg = buildPgPoolConfig('postgresql://user:pass@db.internal:5432/buddy?sslmode=disable');
+  assert.equal(disabledCfg.ssl, false);
+});
+
+test('resolveVercelApiUrl reconstructs direct, query, array, and header-rewritten paths without duplicate /api prefixes', () => {
+  const mkReq = (
+    url: string,
+    headers: http.IncomingHttpHeaders = {},
+    query?: Record<string, string | string[] | undefined>
+  ): VercelIncomingRequest => ({ url, headers, query }) as VercelIncomingRequest;
+
+  // Direct preserved req.url (standard Vercel rewrite `/api/(.*)` -> `/api`)
+  const direct = resolveVercelApiUrl(
+    mkReq('/api/ai/conversations?limit=20', { host: 'buddy-elder-ai.vercel.app' })
+  );
+  assert.equal(direct.pathname, '/api/ai/conversations');
+  assert.equal(direct.searchParams.get('limit'), '20');
+
+  // Legacy __path query parameter (single + multi-value)
+  assert.equal(
+    resolveVercelApiUrl(mkReq('/api/index?__path=auth/login', { host: 'buddy-elder-ai.vercel.app' })).pathname,
+    '/api/auth/login'
+  );
+  const withQuery = resolveVercelApiUrl(
+    mkReq('/api/index?__path=ai/conversations&limit=20', { host: 'buddy-elder-ai.vercel.app' })
+  );
+  assert.equal(withQuery.pathname, '/api/ai/conversations');
+  assert.equal(withQuery.searchParams.get('limit'), '20');
+  assert.equal(withQuery.searchParams.get('__path'), null);
+
+  const multiPath = resolveVercelApiUrl(
+    mkReq('/api?__path=ai&__path=conversations&limit=15', { host: 'buddy-elder-ai.vercel.app' })
+  );
+  assert.equal(multiPath.pathname, '/api/ai/conversations');
+  assert.equal(multiPath.searchParams.get('limit'), '15');
+
+  const namedPath = resolveVercelApiUrl(
+    mkReq('/api?path=ai/conversations&offset=5', { host: 'buddy-elder-ai.vercel.app' })
+  );
+  assert.equal(namedPath.pathname, '/api/ai/conversations');
+  assert.equal(namedPath.searchParams.get('offset'), '5');
+  assert.equal(namedPath.searchParams.get('path'), null);
+
+  // req.query array fallback
+  assert.equal(
+    resolveVercelApiUrl(
+      mkReq('/api', { host: 'buddy-elder-ai.vercel.app' }, { path: ['ai', 'conversations'] })
+    ).pathname,
+    '/api/ai/conversations'
+  );
+
+  // Proxy/rewrite header fallbacks when Vercel resets req.url to /api
+  const fromVercelHeader = resolveVercelApiUrl(
+    mkReq('/api', {
+      host: 'buddy-elder-ai.vercel.app',
+      'x-vercel-original-url': '/api/ai/conversations?limit=12',
+    })
+  );
+  assert.equal(fromVercelHeader.pathname, '/api/ai/conversations');
+  assert.equal(fromVercelHeader.searchParams.get('limit'), '12');
+
+  const fromRouteMatches = resolveVercelApiUrl(
+    mkReq('/api', {
+      host: 'buddy-elder-ai.vercel.app',
+      'x-now-route-matches': '1=ai%2Fconversations',
+    })
+  );
+  assert.equal(fromRouteMatches.pathname, '/api/ai/conversations');
+
+  // Duplicate prefix & trailing slash normalization
+  assert.equal(
+    resolveVercelApiUrl(mkReq('/api/index?__path=api/health', { host: 'buddy-elder-ai.vercel.app' })).pathname,
+    '/api/health'
+  );
+  assert.equal(
+    resolveVercelApiUrl(mkReq('/api/api/ai/conversations', { host: 'buddy-elder-ai.vercel.app' })).pathname,
+    '/api/ai/conversations'
+  );
+  assert.equal(
+    resolveVercelApiUrl(mkReq('/api/index', { host: 'buddy-elder-ai.vercel.app' })).pathname,
+    '/api'
+  );
+  assert.equal(
+    resolveVercelApiUrl(mkReq('/api/', { host: 'buddy-elder-ai.vercel.app' })).pathname,
+    '/api'
+  );
+
+  // defaultPath fallback for dedicated api/health.ts entry point
+  assert.equal(
+    resolveVercelApiUrl(mkReq('/', { host: 'buddy-elder-ai.vercel.app' }), '/api/health').pathname,
+    '/api/health'
+  );
+  assert.equal(
+    resolveVercelApiUrl(mkReq('/api/health', { host: 'buddy-elder-ai.vercel.app' }), '/api/health').pathname,
+    '/api/health'
+  );
+});
+
+test('Direct Vercel routing returns JSON (never HTML) for /api/health, /api/ai/conversations (unauth & auth), header rewrites, and unknown /api/*', async () => {
+  const pglite = new PGlite();
+  try {
+    const pool = createPglitePoolAdapter(pglite);
+    await runPostgresMigrations(pool);
+    const db = new PgDbClient(pool);
+    const { server, baseUrl } = await startVercelTestServer(db);
+    try {
+      // 1. Direct GET /api/health -> 200 JSON + no-store
+      const healthRes = await fetch(`${baseUrl}/api/health`);
+      assert.equal(healthRes.status, 200);
+      assert.match(healthRes.headers.get('content-type') || '', /application\/json/i);
+      assert.match(healthRes.headers.get('cache-control') || '', /no-store/i);
+      const healthJson = (await healthRes.json()) as { ok: boolean; runtime: string };
+      assert.equal(healthJson.ok, true);
+      assert.equal(healthJson.runtime, 'vercel-serverless');
+
+      // 2. Unauthenticated GET /api/ai/conversations -> 401 JSON (never 200 HTML)
+      const unauthConv = await fetch(`${baseUrl}/api/ai/conversations`);
+      assert.equal(unauthConv.status, 401);
+      assert.match(unauthConv.headers.get('content-type') || '', /application\/json/i);
+      const unauthBody = (await unauthConv.json()) as { code: string };
+      assert.equal(unauthBody.code, 'AUTH_REQUIRED');
+
+      // 3. Register + authenticated GET /api/ai/conversations (direct + header-rewritten)
+      const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'BuddyElderAI',
+        },
+        body: JSON.stringify({
+          name: 'Meera Joshi',
+          email: 'meera.direct@example.com',
+          password: 'DirectPassword!1',
+          role: 'senior',
+        }),
+      });
+      assert.equal(regRes.status, 201);
+      const regJson = (await regRes.json()) as { token: string };
+
+      const authedDirect = await fetch(`${baseUrl}/api/ai/conversations`, {
+        headers: { Authorization: `Bearer ${regJson.token}` },
+      });
+      assert.equal(authedDirect.status, 200);
+      assert.match(authedDirect.headers.get('content-type') || '', /application\/json/i);
+      const authedDirectJson = (await authedDirect.json()) as { conversations: unknown[] };
+      assert.ok(Array.isArray(authedDirectJson.conversations));
+
+      const authedHeaderRewrite = await fetch(`${baseUrl}/api`, {
+        headers: {
+          Authorization: `Bearer ${regJson.token}`,
+          'x-vercel-original-url': '/api/ai/conversations',
+        },
+      });
+      assert.equal(authedHeaderRewrite.status, 200);
+      assert.match(authedHeaderRewrite.headers.get('content-type') || '', /application\/json/i);
+      const authedHeaderJson = (await authedHeaderRewrite.json()) as { conversations: unknown[] };
+      assert.ok(Array.isArray(authedHeaderJson.conversations));
+
+      // 4. Unknown /api/* route returns 404 JSON (never 200 HTML)
+      const notFound = await fetch(`${baseUrl}/api/does-not-exist`);
+      assert.equal(notFound.status, 404);
+      assert.match(notFound.headers.get('content-type') || '', /application\/json/i);
+      const notFoundJson = (await notFound.json()) as { code: string };
+      assert.equal(notFoundJson.code, 'NOT_FOUND');
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  } finally {
+    await pglite.close();
+  }
+});
+
+test('PostgreSQL migrations apply cleanly on real PostgreSQL (PGlite), create all 21 tables + 15 indexes, and are idempotent', async () => {
+  const pglite = new PGlite();
+  try {
+    const pool = createPglitePoolAdapter(pglite);
+    const db = new PgDbClient(pool);
+
+    const connCheck = await testPostgresConnection(db);
+    assert.equal(connCheck.connected, true);
+    assert.equal(connCheck.engine, 'postgres');
+
+    // With auto-migrate disabled, unmigrated DB maps PostgreSQL 42P01 to JSON 503 DATABASE_SCHEMA_MISSING
+    const { server: unmigratedSrv, baseUrl: unmigratedUrl } = await startVercelTestServer(db, {
+      BUDDY_AUTO_MIGRATE: 'false',
+    });
+    try {
+      const loginBeforeMigrate = await fetch(`${unmigratedUrl}/api/index?__path=auth/login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'BuddyElderAI',
+          Origin: 'https://buddy-elder-ai.vercel.app',
+        },
+        body: JSON.stringify({ email: 'test@example.com', password: 'password123' }),
+      });
+      assert.equal(loginBeforeMigrate.status, 503);
+      assert.equal(
+        loginBeforeMigrate.headers.get('access-control-allow-origin'),
+        'https://buddy-elder-ai.vercel.app'
+      );
+      const body = (await loginBeforeMigrate.json()) as { code: string; error: string };
+      assert.equal(body.code, 'DATABASE_SCHEMA_MISSING');
+
+      const sessionBeforeMigrate = await fetch(`${unmigratedUrl}/api/index?__path=auth/session`);
+      assert.equal(sessionBeforeMigrate.status, 503);
+      const sessionBody = (await sessionBeforeMigrate.json()) as { code: string };
+      assert.equal(sessionBody.code, 'DATABASE_SCHEMA_MISSING');
+
+      const validSignedJwt = await runWithRuntimeEnv(
+        { JWT_SECRET: 'vercel-test-jwt-secret-key-at-least-32-chars!!' },
+        async () =>
+          signAuthJwt({
+            sub: 'u-check',
+            email: 'check@example.com',
+            role: 'senior',
+            jti: 'jti-check',
+            iat: Math.floor(Date.now() / 1000),
+            exp: Math.floor(Date.now() / 1000) + 3600,
+          })
+      );
+      const protectedBeforeMigrate = await fetch(`${unmigratedUrl}/api/index?__path=settings`, {
+        headers: { Authorization: `Bearer ${validSignedJwt}` },
+      });
+      assert.equal(protectedBeforeMigrate.status, 503);
+      const protectedBody = (await protectedBeforeMigrate.json()) as { code: string };
+      assert.equal(protectedBody.code, 'DATABASE_SCHEMA_MISSING');
+    } finally {
+      unmigratedSrv.closeAllConnections?.();
+      await new Promise<void>((resolve) => unmigratedSrv.close(() => resolve()));
+    }
+
+    // Dry run reports pending migrations without mutating schema
+    const dryRun = await runPostgresMigrations(pool, { dryRun: true });
+    assert.equal(dryRun.applied.length, 2);
+    assert.equal(dryRun.skipped.length, 0);
+
+    // First real run applies both SQL migrations
+    const firstRun = await runPostgresMigrations(pool);
+    assert.deepEqual(firstRun.applied, [
+      '0001_initial_schema.sql',
+      '0002_user_preferences_and_auth_indexes.sql',
+    ]);
+    assert.deepEqual(firstRun.missingTables, []);
+    for (const table of REQUIRED_TABLES) {
+      assert.ok(firstRun.existingTables.includes(table), `Missing table ${table}`);
+    }
+
+    // Verify all 15 custom indexes exist in pg_indexes
+    const indexRows = await pglite.query<{ indexname: string }>(
+      `SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname LIKE 'idx_%' ORDER BY indexname ASC`
+    );
+    assert.equal(indexRows.rows.length, 15, `Expected 15 custom indexes, got ${indexRows.rows.length}`);
+
+    // Re-running migrations is a safe no-op
+    const secondRun = await runPostgresMigrations(pool);
+    assert.deepEqual(secondRun.applied, []);
+    assert.equal(secondRun.skipped.length, 2);
+    assert.deepEqual(secondRun.missingTables, []);
+  } finally {
+    await pglite.close();
+  }
+});
+
+test('Auto-initializes missing PostgreSQL tables non-destructively on first API request and stays in sync with migrate-postgres', async () => {
+  const pglite = new PGlite();
+  try {
+    const pool = createPglitePoolAdapter(pglite);
+    const db = new PgDbClient(pool);
+    const { server, baseUrl } = await startVercelTestServer(db);
+    try {
+      // Simulate concurrent cold-start auth/session + protected endpoint calls on a fresh empty DB
+      const [sessionRes, settingsRes, dbHealthRes] = await Promise.all([
+        fetch(`${baseUrl}/api/index?__path=auth/session`),
+        fetch(`${baseUrl}/api/index?__path=settings`, {
+          headers: { Cookie: 'buddy_session=stale-cookie' },
+        }),
+        fetch(`${baseUrl}/api/index?__path=health/db`),
+      ]);
+
+      assert.equal(sessionRes.status, 200);
+      const sessionJson = (await sessionRes.json()) as { authenticated: boolean };
+      assert.equal(sessionJson.authenticated, false);
+
+      assert.equal(settingsRes.status, 401);
+
+      assert.equal(dbHealthRes.status, 200);
+      const dbHealthJson = (await dbHealthRes.json()) as {
+        ok: boolean;
+        schemaReady: boolean;
+        missingTables: string[];
+      };
+      assert.equal(dbHealthJson.ok, true);
+      assert.equal(dbHealthJson.schemaReady, true);
+      assert.deepEqual(dbHealthJson.missingTables, []);
+
+      // CLI migration runner recognizes auto-initialized migrations as already applied
+      const status = await runPostgresMigrations(pool, { statusOnly: true });
+      assert.deepEqual(status.applied, []);
+      assert.equal(status.skipped.length, 2);
+      assert.deepEqual(status.missingTables, []);
+
+      // Verify all 15 custom indexes were created
+      const indexRows = await pglite.query<{ indexname: string }>(
+        `SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname LIKE 'idx_%'`
+      );
+      assert.equal(indexRows.rows.length, 15);
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  } finally {
+    await pglite.close();
+  }
+});
+
+test('End-to-end Vercel Serverless + real PostgreSQL auth, RBAC, features, password reset, malformed JSON, and Gemini AI success/429 isolation', async () => {
+  const pglite = new PGlite();
+  let mockGeminiMode: 'ok' | 'quota_429' = 'ok';
+  const mockGeminiServer = http.createServer((req, res) => {
+    if ((req.url || '').includes('/models') && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          models: [
+            {
+              name: 'models/gemini-2.5-flash',
+              supportedGenerationMethods: ['generateContent'],
+            },
+          ],
+        })
+      );
+      return;
+    }
+
+    if (mockGeminiMode === 'quota_429') {
+      res.writeHead(429, {
+        'Content-Type': 'application/json',
+        'Retry-After': '45',
+      });
+      res.end(
+        JSON.stringify({
+          error: {
+            code: 429,
+            status: 'RESOURCE_EXHAUSTED',
+            message: 'Quota exceeded for quota metric generativelanguage.googleapis.com/generate_content_free_tier_requests.',
+          },
+        })
+      );
+      return;
+    }
+
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  text: JSON.stringify({
+                    reply: 'Hello Asha! Your afternoon water reminder is all set. Stay cozy!',
+                    riskLevel: 'low',
+                    riskCategory: 'none',
+                    summaryForCaregiver: null,
+                    suggestedAction: 'Drink a glass of water.',
+                  }),
+                },
+              ],
+            },
+            finishReason: 'STOP',
+          },
+        ],
+      })
+    );
+  });
+
+  const mockGeminiUrl = await new Promise<string>((resolve) => {
+    mockGeminiServer.listen(0, '127.0.0.1', () => {
+      const addr = mockGeminiServer.address() as { port: number };
+      resolve(`http://127.0.0.1:${addr.port}`);
+    });
+  });
+
+  const pool = createPglitePoolAdapter(pglite);
+  await runPostgresMigrations(pool);
+  const db = new PgDbClient(pool);
+
+  const { server, baseUrl } = await startVercelTestServer(db, {
+    GEMINI_API_KEY: 'AIzaTESTKEYTESTKEYTESTKEYTESTKEYTEST1',
+    GEMINI_MODEL: 'gemini-2.5-flash',
+    GEMINI_FALLBACK_MODEL: 'gemini-2.5-flash-lite',
+    GOOGLE_GEMINI_BASE_URL: mockGeminiUrl,
+  });
+
+  const reqJson = async (
+    apiPath: string,
+    opts: { method?: string; body?: unknown; token?: string; cookie?: string; origin?: string } = {}
+  ) => {
+    const cleanSub = apiPath.replace(/^\/api\/?/, '');
+    const target = cleanSub
+      ? `${baseUrl}/api/index?__path=${encodeURIComponent(cleanSub)}`
+      : `${baseUrl}/api/index`;
+    const headers: Record<string, string> = {
+      'X-Requested-With': 'BuddyElderAI',
+      'X-Forwarded-Proto': 'https',
+      'X-Forwarded-Host': 'buddy-elder-ai.vercel.app',
+    };
+    if (opts.origin) headers.Origin = opts.origin;
+    if (opts.token) headers.Authorization = `Bearer ${opts.token}`;
+    if (opts.cookie) headers.Cookie = opts.cookie;
+    if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
+    const res = await fetch(target, {
+      method: opts.method ?? 'GET',
+      headers,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    });
+    const text = await res.text();
+    const data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    return { status: res.status, headers: res.headers, data };
+  };
+
+  try {
+    // 1. Health & DB health endpoints confirm PostgreSQL + all 21 tables
+    const health = await reqJson('/api/health');
+    assert.equal(health.status, 200);
+    assert.equal(health.data.ok, true);
+    assert.equal(health.data.runtime, 'vercel-serverless');
+    assert.equal((health.data.database as Record<string, unknown>).engine, 'postgres');
+
+    const dbHealth = await reqJson('/api/health/db');
+    assert.equal(dbHealth.status, 200);
+    assert.equal(dbHealth.data.ok, true);
+    assert.equal(dbHealth.data.engine, 'postgres');
+    assert.equal(dbHealth.data.schemaReady, true);
+    assert.deepEqual(dbHealth.data.missingTables, []);
+
+    // 2. Malformed JSON returns 400 JSON with CORS header
+    const badJson = await fetch(`${baseUrl}/api/index?__path=auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'BuddyElderAI',
+        Origin: 'https://buddy-elder-ai.vercel.app',
+      },
+      body: '{not-valid-json',
+    });
+    assert.equal(badJson.status, 400);
+    assert.equal(badJson.headers.get('access-control-allow-origin'), 'https://buddy-elder-ai.vercel.app');
+    const badJsonBody = (await badJson.json()) as { code: string };
+    assert.equal(badJsonBody.code, 'INVALID_JSON');
+
+    // 3. Senior signup (201) + duplicate email (409)
+    const seniorEmail = 'asha.vercel@example.com';
+    const seniorReg = await reqJson('/api/auth/register', {
+      method: 'POST',
+      body: {
+        name: 'Asha Kulkarni',
+        email: seniorEmail,
+        phone: '+919811112222',
+        password: 'StrongPassword!1',
+        role: 'senior',
+        language: 'en',
+      },
+    });
+    assert.equal(seniorReg.status, 201);
+    const seniorCookie = (seniorReg.headers.get('set-cookie') || '').split(';')[0];
+    assert.ok(seniorCookie.startsWith('buddy_session='));
+    assert.ok((seniorReg.headers.get('set-cookie') || '').includes('HttpOnly'));
+    assert.ok((seniorReg.headers.get('set-cookie') || '').includes('Secure'));
+    const seniorToken = String(seniorReg.data.token);
+    assert.ok(seniorToken.split('.').length === 3);
+
+    const dupReg = await reqJson('/api/auth/register', {
+      method: 'POST',
+      body: {
+        name: 'Duplicate Asha',
+        email: seniorEmail,
+        password: 'StrongPassword!1',
+        role: 'senior',
+      },
+    });
+    assert.equal(dupReg.status, 409);
+
+    // 4. Verify wrong password returns 401 and correct password returns 200
+    const badLogin = await reqJson('/api/auth/login', {
+      method: 'POST',
+      body: { email: seniorEmail, password: 'WrongPassword!9' },
+    });
+    assert.equal(badLogin.status, 401);
+
+    const goodLogin = await reqJson('/api/auth/login', {
+      method: 'POST',
+      body: { email: seniorEmail, password: 'StrongPassword!1' },
+    });
+    assert.equal(goodLogin.status, 200);
+    const loginToken = String(goodLogin.data.token);
+
+    // 5. Session restoration (page refresh) via HttpOnly cookie and Bearer JWT
+    const restoredSession = await reqJson('/api/auth/session', { cookie: seniorCookie });
+    assert.equal(restoredSession.status, 200);
+    assert.equal(restoredSession.data.authenticated, true);
+    assert.equal((restoredSession.data.user as { email: string }).email, seniorEmail);
+
+    // 6. Expired JWT is rejected cleanly
+    const seniorUserId = (restoredSession.data.user as { id: string }).id;
+    const expiredJwt = await runWithRuntimeEnv(
+      { JWT_SECRET: 'vercel-test-jwt-secret-key-at-least-32-chars!!' },
+      async () =>
+        signAuthJwt({
+          sub: seniorUserId,
+          email: seniorEmail,
+          role: 'senior',
+          jti: 'expired-jti',
+          iat: 1000,
+          exp: 1001,
+        })
+    );
+    const expiredCheck = await reqJson('/api/settings', { token: expiredJwt });
+    assert.equal(expiredCheck.status, 401);
+
+    // 7. Caregiver signup, RBAC isolation, invite code link, and dashboard
+    const cgReg = await reqJson('/api/auth/register', {
+      method: 'POST',
+      body: {
+        name: 'Rohan Kulkarni',
+        email: 'rohan.vercel@example.com',
+        phone: '+919822223333',
+        password: 'CaregiverPass!1',
+        role: 'caregiver',
+        language: 'en',
+      },
+    });
+    assert.equal(cgReg.status, 201);
+    const cgToken = String(cgReg.data.token);
+
+    // Senior cannot call caregiver dashboard (403)
+    const forbiddenDash = await reqJson('/api/caregiver/dashboard', { token: loginToken });
+    assert.equal(forbiddenDash.status, 403);
+
+    const inviteRes = await reqJson('/api/permissions/invite', {
+      method: 'POST',
+      token: loginToken,
+      body: { relationship: 'Son', sharingLevel: 'balanced' },
+    });
+    assert.equal(inviteRes.status, 201);
+    const inviteCode = String(inviteRes.data.inviteCode);
+    assert.ok(inviteCode.startsWith('BE-'));
+
+    const linkRes = await reqJson('/api/caregiver/link', {
+      method: 'POST',
+      token: cgToken,
+      body: { inviteCode },
+    });
+    assert.equal(linkRes.status, 200);
+
+    const cgDash = await reqJson('/api/caregiver/dashboard', { token: cgToken });
+    assert.equal(cgDash.status, 200);
+    assert.ok(Array.isArray(cgDash.data.seniors) && cgDash.data.seniors.length === 1);
+
+    // 8. Core senior CRUD features persisted in PostgreSQL
+    const checkin = await reqJson('/api/checkins', {
+      method: 'POST',
+      token: loginToken,
+      body: { mood: 'good', medicationTaken: 'yes', feelsSafe: true, note: 'Had morning tea' },
+    });
+    assert.equal(checkin.status, 201);
+
+    const reminder = await reqJson('/api/reminders', {
+      method: 'POST',
+      token: loginToken,
+      body: {
+        title: 'Evening walk',
+        message: 'Take a 15-minute walk in the courtyard',
+        scheduledFor: new Date(Date.now() + 3600_000).toISOString(),
+        category: 'wellness',
+      },
+    });
+    assert.equal(reminder.status, 201);
+
+    const settingsUpdate = await reqJson('/api/settings', {
+      method: 'PUT',
+      token: loginToken,
+      body: { text_size: 'lg', voice_speed: 'slow' },
+    });
+    assert.equal(settingsUpdate.status, 200);
+
+    const lessonsList = await reqJson('/api/lessons', { token: loginToken });
+    assert.equal(lessonsList.status, 200);
+    const firstLesson = (lessonsList.data.lessons as Array<{ id: string }>)[0];
+    assert.ok(firstLesson?.id);
+
+    const lessonRes = await reqJson(`/api/lessons/${firstLesson.id}/progress`, {
+      method: 'PUT',
+      token: loginToken,
+      body: { completedSteps: [1, 2], lastStep: 2, isCompleted: true },
+    });
+    assert.equal(lessonRes.status, 200);
+
+    // ON CONFLICT (senior_id) DO NOTHING check via messaging onboarding read/update
+    const msgStatus = await reqJson('/api/messaging/onboarding', { token: loginToken });
+    assert.equal(msgStatus.status, 200);
+
+    // 9. Gemini AI chat success + 429 quota exhaustion isolation (user message saved, session stays valid)
+    const convRes = await reqJson('/api/ai/conversations', {
+      method: 'POST',
+      token: loginToken,
+      body: { title: 'Morning Chat' },
+    });
+    assert.equal(convRes.status, 201);
+    const convId = String((convRes.data.conversation as { id: string }).id);
+
+    mockGeminiMode = 'ok';
+    const aiOk = await reqJson(`/api/ai/conversations/${convId}/messages`, {
+      method: 'POST',
+      token: loginToken,
+      body: { message: 'Remind me to drink water this afternoon.', language: 'en' },
+    });
+    assert.equal(aiOk.status, 200);
+    assert.ok(String((aiOk.data.assistantMessage as { content: string }).content).includes('water'));
+
+    mockGeminiMode = 'quota_429';
+    const aiQuota = await reqJson(`/api/ai/conversations/${convId}/messages`, {
+      method: 'POST',
+      token: loginToken,
+      body: { message: 'Can you also suggest a gentle stretch?', language: 'en' },
+    });
+    assert.equal(aiQuota.status, 429);
+    assert.equal(aiQuota.data.userMessageSaved, true);
+
+    // Auth/database session remains completely unaffected after Gemini 429
+    const stillAuthed = await reqJson('/api/auth/session', { token: loginToken });
+    assert.equal(stillAuthed.status, 200);
+    assert.equal(stillAuthed.data.authenticated, true);
+
+    // 10. Password reset (forgot-password -> password_resets row -> reset-password -> login with new password)
+    const forgotRes = await reqJson('/api/auth/forgot-password', {
+      method: 'POST',
+      body: { email: seniorEmail },
+    });
+    assert.equal(forgotRes.status, 200);
+    const resetTokenRow = await db.queryOne<{ id: string }>(
+      `SELECT id FROM password_resets WHERE user_id = ?`,
+      [seniorUserId]
+    );
+    assert.ok(resetTokenRow?.id, 'Expected password_resets record to be created');
+
+    const rawResetCode = '482913';
+    await db.execute(`UPDATE password_resets SET code_hash = ? WHERE id = ?`, [
+      hashToken(rawResetCode),
+      resetTokenRow.id,
+    ]);
+
+    const resetRes = await reqJson('/api/auth/reset-password', {
+      method: 'POST',
+      body: { email: seniorEmail, code: rawResetCode, newPassword: 'BrandNewPassword!2' },
+    });
+    assert.equal(resetRes.status, 200);
+
+    const relogin = await reqJson('/api/auth/login', {
+      method: 'POST',
+      body: { email: seniorEmail, password: 'BrandNewPassword!2' },
+    });
+    assert.equal(relogin.status, 200);
+    const freshToken = String(relogin.data.token);
+
+    // 11. Logout invalidates the session in PostgreSQL
+    const logoutRes = await reqJson('/api/auth/logout', {
+      method: 'POST',
+      token: freshToken,
+    });
+    assert.equal(logoutRes.status, 200);
+
+    const afterLogout = await reqJson('/api/settings', { token: freshToken });
+    assert.equal(afterLogout.status, 401);
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    mockGeminiServer.closeAllConnections?.();
+    await new Promise<void>((resolve) => mockGeminiServer.close(() => resolve()));
+    await pglite.close();
+  }
+});
+
+test('handleVercelRequest supports pre-parsed req.body when runtime consumes request stream', async () => {
+  const pglite = new PGlite();
+  try {
+    const pool = createPglitePoolAdapter(pglite);
+    await runPostgresMigrations(pool);
+    const db = new PgDbClient(pool);
+
+    const { Readable } = await import('node:stream');
+    const fakeReq = Readable.from([]) as unknown as VercelIncomingRequest;
+    fakeReq.method = 'POST';
+    fakeReq.url = '/api/index?__path=auth/register';
+    fakeReq.headers = {
+      host: 'buddy-elder-ai.vercel.app',
+      'content-type': 'application/json',
+      'x-requested-with': 'BuddyElderAI',
+      'x-forwarded-proto': 'https',
+    };
+    fakeReq.body = {
+      name: 'Preparsed Senior',
+      email: 'preparsed@example.com',
+      password: 'Password123!',
+      role: 'senior',
+    };
+
+    const chunks: Buffer[] = [];
+    const respHeaders = new Map<string, string | string[]>();
+    const fakeResState = {
+      statusCode: 200,
+      headersSent: false,
+      setHeader(k: string, v: string | string[]) {
+        respHeaders.set(k.toLowerCase(), v);
+      },
+      end(data?: Buffer | string) {
+        if (data) chunks.push(typeof data === 'string' ? Buffer.from(data) : data);
+        fakeResState.headersSent = true;
+      },
+    };
+    const fakeRes = fakeResState as unknown as http.ServerResponse;
+
+    await handleVercelRequest(fakeReq, fakeRes, {
+      db,
+      env: {
+        NODE_ENV: 'production',
+        VERCEL: '1',
+        JWT_SECRET: 'vercel-test-jwt-secret-key-at-least-32-chars!!',
+      },
+    });
+
+    assert.equal(fakeRes.statusCode, 201);
+    const payload = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { user: { email: string } };
+    assert.equal(payload.user.email, 'preparsed@example.com');
+  } finally {
+    await pglite.close();
+  }
+});
+
+test('Non-destructive SQLite -> PostgreSQL migration preserves row-count parity across 21 tables and keeps password hashes valid', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'buddy-pg-migrate-'));
+  const sqlitePath = path.join(tmpDir, 'source.db');
+  const dumpPath = path.join(tmpDir, 'dump.sql');
+  const prevDbPath = process.env.BUDDY_DB_PATH;
+  const pglite = new PGlite();
+
+  try {
+    closeDb();
+    process.env.BUDDY_DB_PATH = sqlitePath;
+    const sqlite = getSqliteClient();
+    const now = new Date().toISOString();
+    const passwordHash = hashPassword('MigratedPass!2026');
+
+    await sqlite.execute(
+      `INSERT INTO users (id, name, email, phone, password_hash, role, language, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ['u-mig-1', 'Mohan Deshmukh', 'mohan@example.com', '+919833334444', passwordHash, 'senior', 'mr', now, now]
+    );
+    await sqlite.execute(
+      `INSERT INTO user_settings (user_id, text_size, contrast_mode, voice_speed, voice_enabled, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
+      ['u-mig-1', 'xl', 'high', 'slow', 1, now]
+    );
+    await sqlite.execute(
+      `INSERT INTO conversations (id, user_id, title, language, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
+      ['c-mig-1', 'u-mig-1', 'Old Chat', 'mr', now, now]
+    );
+    await sqlite.execute(
+      `INSERT INTO messages (id, conversation_id, role, content, language, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+      ['m-mig-1', 'c-mig-1', 'user', "Namaskar Buddy! It's sunny?", 'mr', now]
+    );
+    closeDb();
+
+    // 1. SQL export file works cleanly with ON CONFLICT DO NOTHING
+    const exported = exportSqliteToPostgresSql({ sourceDbPath: sqlitePath, outSqlPath: dumpPath });
+    assert.ok(exported.totalRows >= 4);
+    const dumpContent = fs.readFileSync(dumpPath, 'utf8');
+    assert.ok(dumpContent.includes('ON CONFLICT DO NOTHING'));
+    assert.ok(dumpContent.includes('mohan@example.com'));
+
+    // 2. Direct parameterized import into PostgreSQL + re-run idempotency
+    const pool = createPglitePoolAdapter(pglite);
+    const firstImport = await importSqliteIntoPostgres({ sourceDbPath: sqlitePath, pool });
+    assert.equal(firstImport.parity.allMatch, true);
+    assert.equal(firstImport.parity.totalSourceRows, exported.totalRows);
+    assert.equal(firstImport.parity.totalDestRows, exported.totalRows);
+
+    const secondImport = await importSqliteIntoPostgres({ sourceDbPath: sqlitePath, pool });
+    assert.equal(secondImport.parity.allMatch, true);
+    assert.equal(secondImport.parity.totalDestRows, exported.totalRows);
+
+    // 3. Migrated user can log in immediately through Vercel serverless API with their original password
+    const pgDb = new PgDbClient(pool);
+    const { server, baseUrl } = await startVercelTestServer(pgDb);
+    try {
+      const loginRes = await fetch(`${baseUrl}/api/index?__path=auth/login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'BuddyElderAI',
+        },
+        body: JSON.stringify({ email: 'mohan@example.com', password: 'MigratedPass!2026' }),
+      });
+      assert.equal(loginRes.status, 200);
+      const loginJson = (await loginRes.json()) as { user: { id: string; language: string } };
+      assert.equal(loginJson.user.id, 'u-mig-1');
+      assert.equal(loginJson.user.language, 'mr');
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+
+    // Source SQLite remains untouched
+    const sourceAfter = collectSqliteTableCounts(sqlitePath);
+    assert.equal(sourceAfter.users, 1);
+  } finally {
+    closeDb();
+    if (prevDbPath === undefined) delete process.env.BUDDY_DB_PATH;
+    else process.env.BUDDY_DB_PATH = prevDbPath;
+    await pglite.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -1,75 +1,82 @@
-# Buddy AI Agent (Buddy Elder AI)
+# Buddy Elder AI
 
-Full-stack React + Vite + TypeScript application powered by **Cloudflare Workers**, **Workers Static Assets**, **Cloudflare D1 (`buddy-ai-agent-db`)**, and **Google Gemini**.
+Buddy Elder AI is a warm, elder-friendly AI companion and caregiver coordination web application with multilingual support (`English`, `Hindi`, `Marathi`, and `Hinglish`), scam protection, daily wellness check-ins, reminders, digital literacy lessons, and family caregiver dashboards.
 
-## Architecture
+## Stack
 
-- **Unified Full-Stack Worker (`buddy-ai-agent2`)**: Configured in `wrangler.jsonc` with `"main": "server/app.ts"`.
-  - `/api/*` requests are routed directly (`run_worker_first`) to the backend Worker `ExportedHandler` (`server/app.ts`) using `env.DB` (Cloudflare D1) and encrypted Worker secrets (`GEMINI_API_KEY`, `JWT_SECRET`, `ADMIN_PASSCODE`).
-  - Frontend SPA routes and built Vite assets (`./dist`) are served through Cloudflare Workers Static Assets (`ASSETS` binding with `single-page-application` fallback).
-- **Database**: Cloudflare D1 (`buddy-ai-agent-db`, binding `DB`, non-destructive migrations in `migrations/`). Local Node development (`npm run dev`) uses local SQLite (`data/buddy-elder.db`).
+- **Frontend:** React 19, TypeScript, Vite, Tailwind CSS
+- **Backend:** Unified TypeScript HTTP API (`server/app.ts`) running as a Vercel Node.js 22 Serverless Function (`api/index.ts`) in production and via `server.ts` in local development
+- **Database:** Neon PostgreSQL (`DATABASE_URL` via pooled `pg` client) in production, with automatic local `node:sqlite` fallback during local development when `DATABASE_URL` is unset
+- **AI:** Server-side Google Gemini API (`@google/genai`) with primary + fallback model handling
+- **Auth:** `scrypt` password hashing, HS256 JWT + SHA-256 hashed session records, `HttpOnly` cookies, and password reset tokens
 
----
-
-## Local Development
+## Quick Start (Local Development)
 
 ```bash
+# 1. Install dependencies
 npm install
-cp .env.example .env   # Add GEMINI_API_KEY and JWT_SECRET for local dev
-npm run dev            # Runs Node server + Vite frontend on http://localhost:3000
+
+# 2. Create local env file from template
+cp .env.example .env
+# Add GEMINI_API_KEY (and optional DATABASE_URL for Neon; otherwise local SQLite is used)
+
+# 3. Start full-stack dev server (http://localhost:3000)
+npm run dev
 ```
 
-Run checks and tests locally:
-```bash
-npm run lint
-npm run typecheck:worker
-npm run worker:check
-npm test
+## Available Scripts
+
+| Command | Purpose |
+| --- | --- |
+| `npm run dev` | Start local Node + Vite full-stack server on port `3000` |
+| `npm run build` | Build production frontend SPA into `dist/` |
+| `npm run start` | Run Node server serving built `dist/` and `/api/*` |
+| `npm run check:api` | Bundle `api/index.ts` and `api/health.ts` with `esbuild` to verify serverless compatibility |
+| `npm run lint` | Run TypeScript type check (`tsc --noEmit`) |
+| `npm test` | Run Gemini, API, and Vercel + PostgreSQL (`PGlite`) integration tests |
+| `npm run db:migrate` | Apply idempotent SQL migrations in `migrations/` to `DATABASE_URL` |
+| `npm run db:migrate:status` | Show applied vs. pending PostgreSQL migrations |
+| `npm run db:migrate:sqlite-to-postgres` | Export or apply existing SQLite data to Neon (`ON CONFLICT DO NOTHING`) |
+
+## Project Structure
+
+```text
+.
+├── api/
+│   ├── health.ts                 # Direct Vercel Function entry (/api/health)
+│   └── index.ts                  # Shared Vercel Function entry (/api & /api/*)
+├── migrations/
+│   ├── 0001_initial_schema.sql
+│   └── 0002_user_preferences_and_auth_indexes.sql
+├── public/                       # Static public assets
+├── scripts/
+│   ├── migrate-postgres.ts       # PostgreSQL migration runner
+│   └── migrate-sqlite-to-postgres.ts
+├── server/
+│   ├── ai.ts                     # Server-side Gemini client & fallback logic
+│   ├── app.ts                    # Shared API router, CORS, health, auth & feature routes
+│   ├── auth.ts                   # scrypt hashing, HS256 JWT, session cookies
+│   ├── db.ts                     # Runtime DB selector (PostgreSQL / local SQLite fallback)
+│   ├── db-types.ts               # Shared DB interface & error types
+│   ├── env.ts                    # Environment helpers & validation
+│   ├── env-file.ts               # Local .env loader
+│   ├── node-app.ts               # Node HTTP adapter for local dev & tests
+│   ├── pg-db.ts                  # Serverless-safe pg.Pool & ? -> $N SQL lexer
+│   ├── router.ts                 # Lightweight Web Request/Response router
+│   ├── sqlite-db.ts              # Local dev SQLite adapter (disabled on Vercel)
+│   └── vercel-handler.ts         # Vercel rewrite normalizer & serverless handler
+├── src/                          # React + Vite frontend
+│   └── lib/api.ts                # Same-origin /api fetch client
+├── tests/
+│   ├── api.test.ts               # Core API, auth, CORS & feature tests
+│   ├── gemini.test.ts            # Gemini integration & quota-handling tests
+│   └── vercel.test.ts            # Vercel handler & real PostgreSQL (PGlite) tests
+├── server.ts                     # Local full-stack dev/preview server
+├── vercel.json                   # Vercel build config, /api rewrites, SPA fallback & headers
+├── .env.example                  # Environment variable template (no secrets)
+└── VERCEL_DEPLOYMENT.md          # Complete Vercel + Neon deployment walkthrough
 ```
 
----
+## Deployment
 
-## Cloudflare Full-Stack Deployment (`buddy-ai-agent2`)
-
-### 1. Authenticate & Verify Your Existing D1 Database ID
-```bash
-npx wrangler login
-npx wrangler d1 list
-```
-Confirm `buddy-ai-agent-db` matches `database_id` in `wrangler.jsonc` (also visible in **Cloudflare Dashboard -> Storage & Databases -> D1 SQL Database -> `buddy-ai-agent-db`**).
-
-### 2. Apply Non-Destructive D1 Schema Migrations
-```bash
-npx wrangler d1 migrations list buddy-ai-agent-db --remote
-npx wrangler d1 migrations apply buddy-ai-agent-db --remote
-```
-
-### 3. Set Encrypted Cloudflare Worker Secrets
-Never put secrets in `wrangler.jsonc`, `.env`, or `VITE_*` variables:
-```bash
-npx wrangler secret put GEMINI_API_KEY
-npx wrangler secret put JWT_SECRET
-npx wrangler secret put ADMIN_PASSCODE
-# Optional:
-npx wrangler secret put BUDDY_MESSAGING_NUMBER
-```
-
-### 4. Build Frontend & Deploy Unified Worker (API + Static Assets)
-```bash
-npm run build
-npx wrangler deploy
-```
-*(Or run `npm run worker:deploy`, which runs `npm run build && wrangler deploy`.)*
-
-### 5. Verify Live Endpoints
-Replace `<your-subdomain>` with the `*.workers.dev` URL printed by `wrangler deploy`:
-```bash
-curl -s https://buddy-ai-agent2.<your-subdomain>.workers.dev/api/health
-curl -s https://buddy-ai-agent2.<your-subdomain>.workers.dev/api/health/db
-```
-Confirm:
-- `/api/health` returns JSON `200` with `"ok": true`, `"database.engine": "d1"`, `"database.ok": true`, and `"ai.configured": true`.
-- `/api/health/db` returns JSON `200` with `"connected": true`, `"engine": "d1"`, and `"tableCount": 21`.
-- Opening `https://buddy-ai-agent2.<your-subdomain>.workers.dev/` loads the React UI and same-origin `/api/*` auth/AI/data flows work without CORS or HTTP 405 errors.
-
-See [`README-CLOUDFLARE.md`](./README-CLOUDFLARE.md) for SQLite-to-D1 data export/parity migration and optional Cloudflare Pages setup.
+See **[VERCEL_DEPLOYMENT.md](./VERCEL_DEPLOYMENT.md)** for full step-by-step instructions on configuring Neon PostgreSQL, running `npm run db:migrate`, setting environment variables, pushing to GitHub, and deploying to Vercel.

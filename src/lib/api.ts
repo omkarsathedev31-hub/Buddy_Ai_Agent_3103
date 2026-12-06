@@ -83,9 +83,9 @@ function isLocalHostname(hostname: string): boolean {
   return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
 }
 
-export function isCloudflarePagesHostname(hostname: string): boolean {
+export function isVercelHostname(hostname: string): boolean {
   const lower = hostname.trim().toLowerCase();
-  return lower === 'pages.dev' || lower.endsWith('.pages.dev');
+  return lower === 'vercel.app' || lower.endsWith('.vercel.app');
 }
 
 export function isAiStudioPreviewHostname(hostname: string): boolean {
@@ -107,7 +107,7 @@ function normalizeBareBackendUrl(cleaned: string): string {
 }
 
 function hasPlaceholderBackendHost(raw: string): boolean {
-  return /[<>]/.test(raw) || /\byour-subdomain\b/i.test(raw);
+  return /[<>]/.test(raw) || /\b(your-subdomain|your-project|your-backend|example-backend)\b/i.test(raw);
 }
 
 export function buildApiUrl(baseUrl: string, path: string): string {
@@ -129,14 +129,9 @@ export function resolveApiBase(
 
   const rawStr = typeof raw === 'string' ? raw.trim().replace(/^["']+|["']+$/g, '').trim() : '';
 
+  // Unified full-stack deployment (Vercel / local Vite+Node / custom domain):
+  // Empty value, "/", or "/api" cleanly uses same-origin "/api/*" requests.
   if (!rawStr || rawStr === 'undefined' || rawStr === 'null' || rawStr === '/' || /^\/api\/?$/i.test(rawStr)) {
-    if (currentLocation && isCloudflarePagesHostname(currentLocation.hostname)) {
-      return {
-        baseUrl: '',
-        configError:
-          'VITE_API_BASE_URL is not configured for this Cloudflare Pages deployment. Set VITE_API_BASE_URL to your deployed Cloudflare Worker URL (for example https://buddy-ai-agent2.<subdomain>.workers.dev) and redeploy.',
-      };
-    }
     return { baseUrl: '' };
   }
 
@@ -144,7 +139,7 @@ export function resolveApiBase(
     return {
       baseUrl: '',
       configError:
-        'VITE_API_BASE_URL still contains a placeholder (<your-subdomain>). Replace it with your actual Cloudflare Worker URL and redeploy.',
+        'VITE_API_BASE_URL still contains a placeholder URL. Leave it unset (or set it to /api) for same-origin Vercel deployments, or replace it with a real https:// backend URL.',
     };
   }
 
@@ -178,7 +173,7 @@ export function resolveApiBase(
     return {
       baseUrl: '',
       configError:
-        'VITE_API_BASE_URL cannot point to localhost on a deployed website. Configure it to your live Cloudflare Worker API URL.',
+        'VITE_API_BASE_URL cannot point to localhost on a deployed website. Leave it unset (or set to /api) for same-origin Vercel deployments, or use your live https:// backend URL.',
     };
   }
 
@@ -194,26 +189,13 @@ export function resolveApiBase(
     };
   }
 
-  // Never allow VITE_API_BASE_URL to point to any Cloudflare Pages static host (*.pages.dev)
-  // or loop back onto a non-local frontend origin itself (which triggers HTTP 405 on POST /api/*).
-  if (isCloudflarePagesHostname(parsed.hostname)) {
-    return {
-      baseUrl: '',
-      configError:
-        'VITE_API_BASE_URL points to a Cloudflare Pages frontend (*.pages.dev). Configure it to your Cloudflare Worker URL (for example https://buddy-ai-agent2.<subdomain>.workers.dev).',
-    };
-  }
-
+  // On unified Vercel deployments, if VITE_API_BASE_URL matches the active browser origin,
+  // normalize to relative same-origin `/api/*` requests.
   if (
     currentLocation &&
-    !isLocalHostname(currentLocation.hostname) &&
     parsed.origin.toLowerCase() === currentLocation.origin.toLowerCase()
   ) {
-    return {
-      baseUrl: '',
-      configError:
-        'VITE_API_BASE_URL points to the frontend website origin instead of the backend API Worker.',
-    };
+    return { baseUrl: '' };
   }
 
   const cleanPath = parsed.pathname.replace(/\/+$/, '').replace(/(?:\/api)+$/i, '');
@@ -483,7 +465,7 @@ export async function apiRequest<T>(
   if (!parsedJson) {
     if (looksLikeHtml(rawText, contentType)) {
       throw new ApiError(
-        `The backend API returned an HTML page instead of JSON (HTTP ${res.status || 502} on ${normalizedPath}). Locally, run npm run dev (port 3000); on Cloudflare Pages, set VITE_API_BASE_URL to your live Cloudflare Worker API URL.`,
+        `The backend API returned an HTML page instead of JSON (HTTP ${res.status || 502} on ${normalizedPath}). Locally, run npm run dev (port 3000); on Vercel, verify that api/index.ts and vercel.json /api rewrites are deployed.`,
         res.status || 502,
         'INVALID_RESPONSE'
       );
@@ -496,7 +478,7 @@ export async function apiRequest<T>(
           ? window.location.origin
           : 'the current host';
         throw new ApiError(
-          `API request (${method} ${normalizedPath}) received HTTP 405 Method Not Allowed from ${targetOrigin}. This occurs when API calls hit the static Cloudflare Pages frontend instead of the Cloudflare Worker backend. Set VITE_API_BASE_URL to your Cloudflare Worker URL and redeploy.`,
+          `API request (${method} ${normalizedPath}) received HTTP 405 Method Not Allowed from ${targetOrigin}. Verify that the Vercel serverless function (api/index.ts) and vercel.json /api rewrites are active and that the request uses a supported HTTP method.`,
           405,
           'METHOD_NOT_ALLOWED'
         );
