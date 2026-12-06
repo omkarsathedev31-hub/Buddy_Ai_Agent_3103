@@ -219,7 +219,10 @@ export async function createSession(
   const tokenHash = hashToken(token);
 
   await db.batch([
-    { sql: `DELETE FROM sessions WHERE expires_at <= ?`, params: [nowIso] },
+    {
+      sql: `DELETE FROM sessions WHERE user_id = ? AND expires_at <= ?`,
+      params: [userId, nowIso],
+    },
     {
       sql: `INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?)`,
       params: [sessionId, userId, tokenHash, expiresAt, nowIso],
@@ -274,9 +277,19 @@ export function isHttpsRequest(req: RouterRequest): boolean {
   return false;
 }
 
-export function setSessionCookie(req: RouterRequest, res: RouterResponse, token: string): void {
-  const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
-  const expiresUtc = new Date(Date.now() + SESSION_TTL_MS).toUTCString();
+export function setSessionCookie(
+  req: RouterRequest,
+  res: RouterResponse,
+  token: string,
+  expiresAtMs?: number
+): void {
+  const nowMs = Date.now();
+  const targetMs =
+    typeof expiresAtMs === 'number' && Number.isFinite(expiresAtMs) && expiresAtMs > nowMs
+      ? expiresAtMs
+      : nowMs + SESSION_TTL_MS;
+  const maxAgeSec = Math.max(1, Math.floor((targetMs - nowMs) / 1000));
+  const expiresUtc = new Date(targetMs).toUTCString();
   const isHttps = isHttpsRequest(req);
   const parts = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
@@ -345,7 +358,10 @@ export function extractSessionCookies(req: RouterRequest): string[] {
     if (idx <= 0) continue;
     const key = part.slice(0, idx).trim();
     if (key !== SESSION_COOKIE_NAME) continue;
-    const rawVal = part.slice(idx + 1).trim();
+    let rawVal = part.slice(idx + 1).trim();
+    if (rawVal.length >= 2 && rawVal.startsWith('"') && rawVal.endsWith('"')) {
+      rawVal = rawVal.slice(1, -1).trim();
+    }
     let decoded = rawVal;
     try {
       decoded = decodeURIComponent(rawVal);
@@ -476,7 +492,7 @@ export async function validateSessionToken(
     role: UserRole | null;
     language: PublicUser['language'] | null;
     is_active: number | boolean | string | null;
-    created_at: string | null;
+    created_at: string | Date | null;
   }>(
     `SELECT
        s.id AS session_id,
@@ -498,20 +514,35 @@ export async function validateSessionToken(
   );
 
   if (!row) {
+    let sessionIdExists = false;
+    try {
+      const byId = await db.queryOne<{ id: string }>(`SELECT id FROM sessions WHERE id = ? LIMIT 1`, [
+        jwtCheck.payload.jti,
+      ]);
+      sessionIdExists = Boolean(byId?.id);
+    } catch {
+      // Diagnostic-only lookup
+    }
     logAuthDiagnostic('SESSION_VALIDATION_RESULT', {
       endpoint: context?.endpoint,
       source: context?.source,
       valid: false,
       detail: 'session_row_missing',
+      sessionIdExists,
       userId: jwtCheck.payload.sub,
       sessionIdPrefix: jwtCheck.payload.jti.slice(0, 8),
       tokenHashPrefix,
       dbEngine: db.engine,
+      jwtSecretSource: jwtCfg.source,
+      jwtSecretFingerprint: jwtCfg.fingerprint,
     });
     return { status: 'not_found', detail: 'session_row_missing' };
   }
 
-  if (row.session_id !== jwtCheck.payload.jti) {
+  const rowSessionId = String(row.session_id).trim();
+  const rowSessionUserId = String(row.session_user_id).trim();
+
+  if (rowSessionId !== jwtCheck.payload.jti) {
     logAuthDiagnostic('SESSION_VALIDATION_RESULT', {
       endpoint: context?.endpoint,
       source: context?.source,
@@ -522,7 +553,8 @@ export async function validateSessionToken(
     return { status: 'not_found', detail: 'session_id_mismatch' };
   }
 
-  if (!row.id || !row.email || !row.name || !row.role || !row.language || !row.created_at) {
+  const rowUserId = row.id ? String(row.id).trim() : null;
+  if (!rowUserId || !row.email || !row.role) {
     logAuthDiagnostic('DATABASE_USER_LOOKUP_RESULT', {
       endpoint: context?.endpoint,
       found: false,
@@ -531,7 +563,7 @@ export async function validateSessionToken(
     return { status: 'not_found', detail: 'user_not_found' };
   }
 
-  if (row.id !== jwtCheck.payload.sub || row.session_user_id !== jwtCheck.payload.sub) {
+  if (rowUserId !== jwtCheck.payload.sub || rowSessionUserId !== jwtCheck.payload.sub) {
     logAuthDiagnostic('DATABASE_USER_LOOKUP_RESULT', {
       endpoint: context?.endpoint,
       found: true,
@@ -540,12 +572,23 @@ export async function validateSessionToken(
     return { status: 'not_found', detail: 'user_mismatch' };
   }
 
+  const normalizedCreatedAt =
+    row.created_at instanceof Date
+      ? row.created_at.toISOString()
+      : typeof row.created_at === 'string' && row.created_at.trim()
+        ? row.created_at.trim()
+        : new Date().toISOString();
+  const normalizedLanguage: PublicUser['language'] =
+    row.language && ['en', 'hi', 'mr', 'hinglish'].includes(row.language) ? row.language : 'en';
+  const normalizedName =
+    typeof row.name === 'string' && row.name.trim() ? row.name.trim() : row.email.split('@')[0] || 'User';
+
   const active = isRowActive(row.is_active);
   logAuthDiagnostic('DATABASE_USER_LOOKUP_RESULT', {
     endpoint: context?.endpoint,
     found: true,
     matchedSubject: true,
-    userId: row.id,
+    userId: rowUserId,
     role: row.role,
     active,
   });
@@ -576,13 +619,23 @@ export async function validateSessionToken(
     return { status: 'inactive', detail: 'user_inactive' };
   }
 
-  let effectiveExpiresAt = new Date(expiresMs).toISOString();
+  // Preserve sliding renewal up to the signed JWT's own `exp` claim so
+  // DB rows, browser cookies, and JWT verification never drift or trigger extra writes.
+  const jwtExpMs = jwtCheck.payload.exp * 1000;
+  let effectiveExpiresMs = Math.min(expiresMs, jwtExpMs);
   let renewed = false;
   if (expiresMs - nowMs < SESSION_TTL_MS / 2) {
-    effectiveExpiresAt = new Date(nowMs + SESSION_TTL_MS).toISOString();
-    await db.execute(`UPDATE sessions SET expires_at = ? WHERE id = ?`, [effectiveExpiresAt, row.session_id]);
-    renewed = true;
+    const candidateMs = Math.min(nowMs + SESSION_TTL_MS, jwtExpMs);
+    if (candidateMs > expiresMs + 1000) {
+      effectiveExpiresMs = candidateMs;
+      await db.execute(`UPDATE sessions SET expires_at = ? WHERE id = ?`, [
+        new Date(effectiveExpiresMs).toISOString(),
+        row.session_id,
+      ]);
+      renewed = true;
+    }
   }
+  const effectiveExpiresAt = new Date(effectiveExpiresMs).toISOString();
 
   logAuthDiagnostic('SESSION_VALIDATION_RESULT', {
     endpoint: context?.endpoint,
@@ -597,16 +650,16 @@ export async function validateSessionToken(
   return {
     status: 'valid',
     user: {
-      id: row.id,
+      id: rowUserId,
       email: row.email,
-      name: row.name,
+      name: normalizedName,
       phone: row.phone,
       role: row.role,
-      language: row.language,
+      language: normalizedLanguage,
       is_active: true,
-      created_at: row.created_at,
+      created_at: normalizedCreatedAt,
     },
-    sessionId: row.session_id,
+    sessionId: rowSessionId,
     expiresAt: effectiveExpiresAt,
     tokenHash,
     renewed,
@@ -752,6 +805,21 @@ export async function requireAuth(req: AuthenticatedRequest, res: RouterResponse
   }
 
   if (resolution.status !== 'valid') {
+    const jwtCfg = getJwtConfigStatus();
+    if (getRuntimeEnvVar('BUDDY_AUTH_DEBUG') !== 'false') {
+      console.warn('[Buddy Auth Failure]', {
+        endpoint: req.path,
+        method: req.method,
+        status: resolution.status,
+        reason: resolution.detail,
+        hasAuthorizationHeader:
+          typeof req.headers.authorization === 'string' && /^Bearer\s+/i.test(req.headers.authorization),
+        hasSessionCookie: hasSessionCookieHeader(req),
+        jwtSecretSource: jwtCfg.source,
+        jwtSecretFingerprint: jwtCfg.fingerprint,
+        timestamp: new Date().toISOString(),
+      });
+    }
     if (hasSessionCookieHeader(req)) {
       clearSessionCookie(req, res);
     }
@@ -786,7 +854,7 @@ export async function requireAuth(req: AuthenticatedRequest, res: RouterResponse
   }
 
   if (resolution.renewed && hasSessionCookieHeader(req)) {
-    setSessionCookie(req, res, resolution.token);
+    setSessionCookie(req, res, resolution.token, Date.parse(resolution.expiresAt));
   }
 
   req.user = resolution.user;

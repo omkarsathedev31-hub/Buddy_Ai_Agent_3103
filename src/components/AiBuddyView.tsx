@@ -57,6 +57,7 @@ export function AiBuddyView() {
   const [lastFailedInput, setLastFailedInput] = useState<string | null>(null);
 
   const [aiConfigured, setAiConfigured] = useState<boolean | null>(null);
+  const [aiConfigMessage, setAiConfigMessage] = useState<string | null>(null);
   const [aiKeyWarning, setAiKeyWarning] = useState<string | null>(null);
   const [loadingList, setLoadingList] = useState(true);
   const [sending, setSending] = useState(false);
@@ -118,15 +119,20 @@ export function AiBuddyView() {
     setLoadingList(true);
     try {
       const [statusRes, convRes] = await Promise.all([
-        apiRequest<{ configured: boolean; model: string; fallbackModel?: string | null; keyWarning?: string }>(
-          '/api/ai/status'
-        ),
+        apiRequest<{
+          configured: boolean;
+          model: string;
+          fallbackModel?: string | null;
+          configMessage?: string;
+          keyWarning?: string;
+        }>('/api/ai/status'),
         apiRequest<{ conversations: Conversation[] }>('/api/ai/conversations'),
       ]);
       const validConvs = Array.isArray(convRes?.conversations)
         ? convRes.conversations.filter((c): c is Conversation => Boolean(c && typeof c.id === 'string'))
         : [];
       setAiConfigured(typeof statusRes?.configured === 'boolean' ? statusRes.configured : null);
+      setAiConfigMessage(typeof statusRes?.configMessage === 'string' ? statusRes.configMessage : null);
       setAiKeyWarning(typeof statusRes?.keyWarning === 'string' ? statusRes.keyWarning : null);
       setConversations(validConvs);
       if (validConvs.length > 0) {
@@ -490,7 +496,8 @@ export function AiBuddyView() {
             </p>
             <p className="text-sm">
               {aiConfigured === false
-                ? 'The server could not find GEMINI_API_KEY. Add it to the .env file in the project folder (or your host\'s environment variables), then restart the server. Real AI replies start working as soon as it is found.'
+                ? aiConfigMessage ||
+                  'The server could not find GEMINI_API_KEY (or GOOGLE_GEMINI_API_KEY). Add GEMINI_API_KEY in Vercel Project Settings -> Environment Variables (or your local .env file), then redeploy or restart the server.'
                 : aiKeyWarning}
             </p>
           </div>

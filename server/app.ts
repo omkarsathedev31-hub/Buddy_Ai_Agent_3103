@@ -562,7 +562,7 @@ export function createApiRouter(): WebRouter {
     }
 
     if (resolution.renewed && hasSessionCookieHeader(req)) {
-      setSessionCookie(req, res, resolution.token);
+      setSessionCookie(req, res, resolution.token, Date.parse(resolution.expiresAt));
     }
 
     const settings = await ensureDefaultSettings(resolution.user.id);
@@ -601,8 +601,8 @@ export function createApiRouter(): WebRouter {
     }
   );
 
-  // Register (Senior or Caregiver only)
-  router.post('/api/auth/register', authLimiter, async (req, res) => {
+  // Register / Signup (Senior or Caregiver only)
+  const handleRegister: Parameters<WebRouter['post']>[1] = async (req, res) => {
     const { email, password, name, phone, role, language } = (req.body ?? {}) as {
       email?: string;
       password?: string;
@@ -673,7 +673,7 @@ export function createApiRouter(): WebRouter {
 
     const settings = await ensureDefaultSettings(userId);
     const session = await createSession(userId);
-    setSessionCookie(req, res, session.token);
+    setSessionCookie(req, res, session.token, Date.parse(session.expiresAt));
     await recordAuditLog(userId, 'user.register', 'users', { role: selectedRole });
 
     res.status(201).json({
@@ -691,7 +691,9 @@ export function createApiRouter(): WebRouter {
       token: session.token,
       expiresAt: session.expiresAt,
     });
-  });
+  };
+  router.post('/api/auth/register', authLimiter, handleRegister);
+  router.post('/api/auth/signup', authLimiter, handleRegister);
 
   // Login
   router.post('/api/auth/login', authLimiter, async (req, res) => {
@@ -756,7 +758,7 @@ export function createApiRouter(): WebRouter {
 
     const settings = await ensureDefaultSettings(row.id);
     const session = await createSession(row.id);
-    setSessionCookie(req, res, session.token);
+    setSessionCookie(req, res, session.token, Date.parse(session.expiresAt));
     await recordAuditLog(row.id, 'user.login', 'sessions', { role: row.role });
 
     logAuthDiagnostic('AUTH_RESPONSE_SENT', {
@@ -837,7 +839,7 @@ export function createApiRouter(): WebRouter {
 
     const settings = await ensureDefaultSettings(userId);
     const session = await createSession(userId);
-    setSessionCookie(req, res, session.token);
+    setSessionCookie(req, res, session.token, Date.parse(session.expiresAt));
     await recordAuditLog(userId, 'admin.claim', 'system_config', { email: cleanEmail });
 
     const userRow = (await db.queryOne<{
@@ -945,7 +947,7 @@ export function createApiRouter(): WebRouter {
 
     const settings = await ensureDefaultSettings(adminRow.id);
     const session = await createSession(adminRow.id);
-    setSessionCookie(req, res, session.token);
+    setSessionCookie(req, res, session.token, Date.parse(session.expiresAt));
     await recordAuditLog(adminRow.id, 'admin.login', 'sessions', {});
 
     res.json({

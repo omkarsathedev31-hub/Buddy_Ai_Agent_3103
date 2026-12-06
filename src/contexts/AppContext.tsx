@@ -197,10 +197,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     } else {
       const err = sessionOutcome.reason;
-      setAuthToken(null);
-      userRef.current = null;
-      setUser(null);
-      setSettings(null);
+      const isTransientServerFailure =
+        err instanceof ApiError &&
+        (err.status === 0 || err.status === 502 || err.status === 503 || err.status === 504);
+      if (!isTransientServerFailure || !userRef.current) {
+        setAuthToken(null);
+        userRef.current = null;
+        setUser(null);
+        setSettings(null);
+      }
       if (healthErrorMsg) {
         setSessionNotice(healthErrorMsg);
       } else if (

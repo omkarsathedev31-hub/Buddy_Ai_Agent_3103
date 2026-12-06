@@ -9,6 +9,7 @@ import {
   PgDbClient,
   buildPgPoolConfig,
   convertPlaceholdersToPg,
+  getDatabaseUrl,
   testPostgresConnection,
   type PgPoolLike,
 } from '../server/pg-db.ts';
@@ -21,7 +22,7 @@ import {
 } from '../scripts/migrate-sqlite-to-postgres.ts';
 import { closeDb, getSqliteClient } from '../server/sqlite-db.ts';
 import { hashPassword, hashToken, signAuthJwt } from '../server/auth.ts';
-import { runWithRuntimeEnv } from '../server/env.ts';
+import { getJwtSecret, isVercelRuntime, runWithRuntimeEnv } from '../server/env.ts';
 
 function createPglitePoolAdapter(pglite: PGlite): PgPoolLike {
   return {
@@ -1317,3 +1318,340 @@ test('Multi-container Vercel auth lifecycle: login, quote-normalized JWT_SECRET,
   }
 });
 
+test('Env normalization handles JWT_SECRET= prefix, Neon psql wrapper, and VERCEL_ENV detection', async () => {
+  const cleanSecret = 'a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6';
+  await runWithRuntimeEnv(
+    {
+      VERCEL_ENV: 'production',
+      JWT_SECRET: `  export JWT_SECRET="${cleanSecret}"  `,
+      DATABASE_URL: `  psql 'postgresql://user:pass@ep-demo-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require'  `,
+    },
+    async () => {
+      assert.equal(isVercelRuntime(), true);
+      assert.equal(getJwtSecret(), cleanSecret);
+      assert.equal(
+        getDatabaseUrl(),
+        'postgresql://user:pass@ep-demo-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require'
+      );
+    }
+  );
+});
+
+test('Full Vercel E2E flow: signup, login, refresh, protected routes, missing key 503, GOOGLE_GEMINI_API_KEY fallback AI chat, history persistence, logout & re-login', async () => {
+  const pglite = new PGlite();
+  const pool = createPglitePoolAdapter(pglite);
+  const db = new PgDbClient(pool);
+  const fakeFallbackKey = 'AIzaSyFakeVercelFallbackKey1234567890AB';
+
+  // Local mock Gemini HTTP server returning structured Buddy JSON reply
+  let receivedGeminiKey = '';
+  const mockGemini = http.createServer((req, res) => {
+    receivedGeminiKey = String(req.headers['x-goog-api-key'] ?? '');
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                role: 'model',
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      reply: 'Hello! I am glad to help you check your phone volume step by step.',
+                      suggestions: ['Increase ring volume', 'Turn on speakerphone'],
+                      safetyAlert: false,
+                    }),
+                  },
+                ],
+              },
+              finishReason: 'STOP',
+            },
+          ],
+        })
+      );
+    });
+  });
+
+  const mockGeminiUrl = await new Promise<string>((resolve) => {
+    mockGemini.listen(0, '127.0.0.1', () => {
+      const addr = mockGemini.address() as { port: number };
+      resolve(`http://127.0.0.1:${addr.port}`);
+    });
+  });
+
+  try {
+    await runPostgresMigrations(pool, { migrationsDir: path.resolve(process.cwd(), 'migrations') });
+    const sharedSecret = 'e2e-vercel-prod-jwt-secret-key-at-least-32-chars!!';
+
+    // Container without any Gemini key (tests clean 503 JSON error)
+    const noAiContainer = await startVercelTestServer(db, {
+      JWT_SECRET: sharedSecret,
+      GEMINI_API_KEY: '',
+      GOOGLE_GEMINI_API_KEY: '',
+    });
+    // Container with backward-compatible GOOGLE_GEMINI_API_KEY fallback only
+    const fallbackAiContainer = await startVercelTestServer(db, {
+      JWT_SECRET: sharedSecret,
+      GEMINI_API_KEY: '',
+      GOOGLE_GEMINI_API_KEY: `  GOOGLE_GEMINI_API_KEY="${fakeFallbackKey}"  `,
+      GOOGLE_GEMINI_BASE_URL: mockGeminiUrl,
+    });
+
+    try {
+      const email = `senior-e2e-${Date.now()}@example.com`;
+      const password = 'SafePassword!2026';
+
+      // 1. Signup
+      const regRes = await fetch(`${noAiContainer.baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'BuddyElderAI',
+        },
+        body: JSON.stringify({
+          name: 'Meera Sharma',
+          email,
+          password,
+          role: 'senior',
+          language: 'en',
+        }),
+      });
+      assert.equal(regRes.status, 201);
+      const regJson = (await regRes.json()) as { token: string; user: { id: string; email: string } };
+      assert.ok(regJson.token);
+      const regCookie = (regRes.headers.get('set-cookie') ?? '').split(';')[0];
+      assert.ok(regCookie.startsWith('buddy_session='));
+
+      // 2. Refresh page while logged in (cookie-only on DIFFERENT container)
+      const refreshRes = await fetch(`${fallbackAiContainer.baseUrl}/api/auth/session`, {
+        headers: { Cookie: regCookie },
+      });
+      assert.equal(refreshRes.status, 200);
+      const refreshJson = (await refreshRes.json()) as {
+        authenticated: boolean;
+        token: string;
+        expiresAt: string;
+        user: { email: string };
+      };
+      assert.equal(refreshJson.authenticated, true);
+      assert.equal(refreshJson.user.email, email);
+      assert.equal(refreshJson.token, regJson.token);
+
+      // 3. Open protected pages
+      for (const route of ['/api/auth/me', '/api/checkins', '/api/lessons', '/api/reminders', '/api/notifications']) {
+        const res = await fetch(`${fallbackAiContainer.baseUrl}${route}`, {
+          headers: { Authorization: `Bearer ${refreshJson.token}` },
+        });
+        assert.equal(res.status, 200, `Expected 200 on ${route}`);
+        assert.match(res.headers.get('content-type') ?? '', /application\/json/i);
+      }
+
+      // 4. Verify missing Gemini key reports Vercel-specific guidance & 503 JSON
+      const missingStatusRes = await fetch(`${noAiContainer.baseUrl}/api/ai/status`, {
+        headers: { Authorization: `Bearer ${refreshJson.token}` },
+      });
+      assert.equal(missingStatusRes.status, 200);
+      const missingStatus = (await missingStatusRes.json()) as {
+        configured: boolean;
+        keyVar: string | null;
+        configMessage?: string;
+      };
+      assert.equal(missingStatus.configured, false);
+      assert.equal(missingStatus.keyVar, null);
+      assert.match(missingStatus.configMessage ?? '', /Vercel Project Settings/i);
+
+      const convCreateRes = await fetch(`${noAiContainer.baseUrl}/api/ai/conversations`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${refreshJson.token}`,
+          'X-Requested-With': 'BuddyElderAI',
+        },
+        body: JSON.stringify({ language: 'en' }),
+      });
+      assert.equal(convCreateRes.status, 201);
+      const convCreateJson = (await convCreateRes.json()) as { conversation: { id: string } };
+      const convId = convCreateJson.conversation.id;
+
+      const missingSendRes = await fetch(`${noAiContainer.baseUrl}/api/ai/conversations/${convId}/messages`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${refreshJson.token}`,
+          'X-Requested-With': 'BuddyElderAI',
+        },
+        body: JSON.stringify({ message: 'Hello Buddy', language: 'en' }),
+      });
+      assert.equal(missingSendRes.status, 503);
+      const missingSendJson = (await missingSendRes.json()) as { code: string; error: { message: string } };
+      assert.equal(missingSendJson.code, 'MISSING_API_KEY');
+      assert.match(missingSendJson.error.message, /GOOGLE_GEMINI_API_KEY/);
+
+      // 5. Send an AI Buddy message using GOOGLE_GEMINI_API_KEY fallback on second container
+      const fallbackStatusRes = await fetch(`${fallbackAiContainer.baseUrl}/api/ai/status`, {
+        headers: { Authorization: `Bearer ${refreshJson.token}` },
+      });
+      const fallbackStatus = (await fallbackStatusRes.json()) as { configured: boolean; keyVar: string };
+      assert.equal(fallbackStatus.configured, true);
+      assert.equal(fallbackStatus.keyVar, 'GOOGLE_GEMINI_API_KEY');
+
+      const sendRes = await fetch(`${fallbackAiContainer.baseUrl}/api/ai/conversations/${convId}/messages`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${refreshJson.token}`,
+          'X-Requested-With': 'BuddyElderAI',
+        },
+        body: JSON.stringify({ message: 'How do I raise my phone volume?', language: 'en' }),
+      });
+      assert.ok(sendRes.status === 200 || sendRes.status === 201, `Expected 200/201, got ${sendRes.status}`);
+      assert.equal(receivedGeminiKey, fakeFallbackKey);
+      const sendJson = (await sendRes.json()) as { assistantMessage?: { content: string }; reply?: string };
+      const replyText = sendJson.assistantMessage?.content ?? sendJson.reply ?? '';
+      assert.match(replyText, /phone volume/i);
+
+      // 6. Sign out and confirm old session rejected
+      const logoutRes = await fetch(`${fallbackAiContainer.baseUrl}/api/auth/logout`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${refreshJson.token}`,
+          Cookie: regCookie,
+          'X-Requested-With': 'BuddyElderAI',
+        },
+      });
+      assert.equal(logoutRes.status, 200);
+      const afterLogout = await fetch(`${noAiContainer.baseUrl}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${refreshJson.token}`, Cookie: regCookie },
+      });
+      assert.equal(afterLogout.status, 401);
+
+      // 7. Sign in again and confirm conversation history persisted in PostgreSQL
+      const reloginRes = await fetch(`${noAiContainer.baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'BuddyElderAI',
+        },
+        body: JSON.stringify({ email, password }),
+      });
+      assert.equal(reloginRes.status, 200);
+      const reloginJson = (await reloginRes.json()) as { token: string };
+      const histRes = await fetch(`${fallbackAiContainer.baseUrl}/api/ai/conversations/${convId}/messages`, {
+        headers: { Authorization: `Bearer ${reloginJson.token}` },
+      });
+      assert.equal(histRes.status, 200);
+      const histJson = (await histRes.json()) as { messages: Array<{ role: string; content: string }> };
+      assert.ok(histJson.messages.some((m) => m.role === 'user' && m.content.includes('phone volume')));
+      assert.ok(histJson.messages.some((m) => m.role === 'assistant' && m.content.includes('phone volume')));
+    } finally {
+      for (const srv of [noAiContainer.server, fallbackAiContainer.server]) {
+        srv.closeAllConnections?.();
+        await new Promise<void>((resolve) => srv.close(() => resolve()));
+      }
+    }
+  } finally {
+    mockGemini.closeAllConnections?.();
+    await new Promise<void>((resolve) => mockGemini.close(() => resolve()));
+    await pglite.close();
+  }
+});
+
+test('Auth regression: /api/auth/signup alias, proxy-quoted session cookie, and legacy blank user fields across containers', async () => {
+  const pglite = new PGlite();
+  const pool = createPglitePoolAdapter(pglite);
+  const db = new PgDbClient(pool);
+
+  try {
+    await runPostgresMigrations(pool, { migrationsDir: path.resolve(process.cwd(), 'migrations') });
+    const sharedSecret = 'regression-vercel-jwt-secret-key-at-least-32-chars!!';
+    const containerA = await startVercelTestServer(db, { JWT_SECRET: sharedSecret });
+    const containerB = await startVercelTestServer(db, { JWT_SECRET: sharedSecret });
+
+    try {
+      const email = `legacy-signup-${Date.now()}@example.com`;
+      const password = 'SafePassword!2026';
+
+      // 1. POST /api/auth/signup alias creates account & sets HttpOnly cookie
+      const signupRes = await fetch(`${containerA.baseUrl}/api/auth/signup`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'BuddyElderAI',
+        },
+        body: JSON.stringify({
+          name: 'Asha Patel',
+          email,
+          password,
+          role: 'senior',
+          language: 'en',
+        }),
+      });
+      assert.equal(signupRes.status, 201);
+      const signupJson = (await signupRes.json()) as {
+        user: { id: string; email: string; name: string; language: string };
+        settings: Record<string, unknown>;
+        token: string;
+        expiresAt: string;
+      };
+      assert.ok(signupJson.token && signupJson.token.split('.').length === 3);
+      assert.ok(signupJson.expiresAt);
+      assert.equal(signupJson.user.email, email);
+      assert.ok(signupJson.settings);
+
+      const setCookie = signupRes.headers.get('set-cookie') ?? '';
+      assert.match(setCookie, /buddy_session=/);
+      assert.match(setCookie, /HttpOnly/i);
+
+      // 2. Proxy-quoted cookie header works across a different serverless container
+      const quotedCookie = `buddy_session="${signupJson.token}"`;
+      const sessionRes = await fetch(`${containerB.baseUrl}/api/auth/session`, {
+        headers: { Cookie: quotedCookie },
+      });
+      assert.equal(sessionRes.status, 200);
+      const sessionJson = (await sessionRes.json()) as { token: string; user: { email: string } };
+      assert.equal(sessionJson.user.email, email);
+      assert.equal(sessionJson.token, signupJson.token);
+
+      const meQuotedRes = await fetch(`${containerB.baseUrl}/api/auth/me`, {
+        headers: { Cookie: quotedCookie },
+      });
+      assert.equal(meQuotedRes.status, 200);
+
+      // 3. Migrated/legacy user row with empty name/language does not fail as user_not_found
+      await pglite.query(`ALTER TABLE users DROP CONSTRAINT IF EXISTS users_language_check`);
+      await pglite.query(`UPDATE users SET name = '', language = '' WHERE id = $1`, [signupJson.user.id]);
+      const meLegacyRes = await fetch(`${containerB.baseUrl}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${signupJson.token}` },
+      });
+      assert.equal(meLegacyRes.status, 200);
+      const meLegacyJson = (await meLegacyRes.json()) as { user: { name: string; language: string } };
+      assert.equal(meLegacyJson.user.language, 'en');
+      assert.equal(meLegacyJson.user.name, email.split('@')[0]);
+
+      // 4. Logout invalidates the session for both quoted cookie and Bearer token
+      const logoutRes = await fetch(`${containerA.baseUrl}/api/auth/logout`, {
+        method: 'POST',
+        headers: {
+          Cookie: quotedCookie,
+          'X-Requested-With': 'BuddyElderAI',
+        },
+      });
+      assert.equal(logoutRes.status, 200);
+
+      const revokedRes = await fetch(`${containerB.baseUrl}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${signupJson.token}`, Cookie: quotedCookie },
+      });
+      assert.equal(revokedRes.status, 401);
+    } finally {
+      for (const srv of [containerA.server, containerB.server]) {
+        srv.closeAllConnections?.();
+        await new Promise<void>((resolve) => srv.close(() => resolve()));
+      }
+    }
+  } finally {
+    await pglite.close();
+  }
+});

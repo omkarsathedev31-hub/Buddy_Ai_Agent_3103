@@ -43,7 +43,17 @@ export function isVercelRuntime(): boolean {
   if (ctx && typeof ctx.VERCEL === 'string') {
     return ctx.VERCEL === '1' || ctx.VERCEL.toLowerCase() === 'true';
   }
-  return typeof process !== 'undefined' && (process.env?.VERCEL === '1' || process.env?.VERCEL === 'true');
+  if (ctx && typeof ctx.VERCEL_ENV === 'string' && ctx.VERCEL_ENV.trim().length > 0) {
+    return true;
+  }
+  if (typeof process === 'undefined' || !process.env) {
+    return false;
+  }
+  const flag = process.env.VERCEL;
+  if (typeof flag === 'string' && flag.trim().length > 0) {
+    return flag === '1' || flag.toLowerCase() === 'true';
+  }
+  return Boolean(process.env.VERCEL_ENV?.trim() || process.env.VERCEL_URL?.trim());
 }
 
 export function getRuntimeEnvVar(name: string): string | undefined {
@@ -207,7 +217,7 @@ export function validateGeminiStartupConfig(): GeminiStartupValidation {
       varName: null,
       source: 'none',
       message: isVercelRuntime()
-        ? 'GEMINI_API_KEY is not configured in Vercel Project Settings -> Environment Variables.'
+        ? 'GEMINI_API_KEY (or fallback GOOGLE_GEMINI_API_KEY) is not configured in Vercel Project Settings -> Environment Variables. Add it for Production and Preview, then redeploy.'
         : `GEMINI_API_KEY was not found (or is still a placeholder) in process.env or .env files ` +
           `(checked ${envReport.directory || process.cwd()}; files found: ${envReport.filesRead.join(', ') || 'none'}). ` +
           `Set GEMINI_API_KEY in Vercel Environment Variables or .env and restart the server.`,
@@ -287,10 +297,13 @@ function normalizeJwtSecretValue(raw: string | undefined | null): string {
   if (!raw) return '';
   let value = raw.replace(/[\u200B-\u200D\u2060\uFEFF]/g, '').trim();
   const quotes = '"\'`\u201C\u201D\u2018\u2019';
-  for (let i = 0; i < 2; i++) {
+  for (let i = 0; i < 3; i++) {
+    const before = value;
     if (value.length >= 2 && quotes.includes(value[0]) && quotes.includes(value[value.length - 1])) {
       value = value.slice(1, -1).trim();
     }
+    value = value.replace(/^(?:export\s+)?(?:AUTH_)?JWT_SECRET\s*=\s*/i, '').trim();
+    if (value === before) break;
   }
   return value;
 }

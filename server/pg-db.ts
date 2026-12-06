@@ -152,7 +152,17 @@ export function getDatabaseUrl(): string | null {
   ];
   for (const raw of candidates) {
     if (!raw || isPlaceholderValue(raw)) continue;
-    const cleaned = raw.trim().replace(/^["']+|["']+$/g, '').trim();
+    let cleaned = raw.replace(/[\u200B-\u200D\u2060\uFEFF]/g, '').trim();
+    for (let i = 0; i < 3; i++) {
+      const before = cleaned;
+      cleaned = cleaned
+        .replace(/^(?:export\s+)?(?:DATABASE_URL|POSTGRES_URL|NEON_DATABASE_URL)\s*=\s*/i, '')
+        .replace(/^psql\s+/i, '')
+        .trim()
+        .replace(/^["'`\u201C\u201D\u2018\u2019]+|["'`\u201C\u201D\u2018\u2019]+$/g, '')
+        .trim();
+      if (cleaned === before) break;
+    }
     if (!cleaned || isPlaceholderValue(cleaned)) continue;
     if (/^(?:postgres|postgresql):\/\//i.test(cleaned)) {
       return cleaned;

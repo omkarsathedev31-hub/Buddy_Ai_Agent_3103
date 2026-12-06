@@ -388,17 +388,18 @@ export function redactSecrets(text: string): string {
 export function getClient(): GoogleGenAI {
   const apiKey = getGeminiApiKey();
   if (!apiKey) {
-    throw new AiServiceError(
-      'The AI assistant has no Gemini API key on the server. Add GEMINI_API_KEY to the .env file in the project folder (or to your host\'s environment variables), restart the server, and try again. Run "npm run diagnose:gemini" to check.',
-      503,
-      'MISSING_API_KEY',
-      'missing_api_key'
-    );
+    const message = isVercelRuntime()
+      ? 'The server could not find GEMINI_API_KEY (or fallback GOOGLE_GEMINI_API_KEY). Add GEMINI_API_KEY in Vercel Project Settings -> Environment Variables for Production and Preview, then redeploy.'
+      : 'The AI assistant has no Gemini API key on the server. Add GEMINI_API_KEY (or GOOGLE_GEMINI_API_KEY) to the .env file in the project folder (or to your host\'s environment variables), restart the server, and try again. Run "npm run diagnose:gemini" to check.';
+    throw new AiServiceError(message, 503, 'MISSING_API_KEY', 'missing_api_key');
   }
   const keyInfo = getGeminiKeyInfo();
   if (keyInfo.formatIssue && /whitespace|non-ASCII/.test(keyInfo.formatIssue)) {
+    const action = isVercelRuntime()
+      ? 'Re-paste the key as one line with no spaces in Vercel Environment Variables, then redeploy.'
+      : 'Re-paste the key as one line with no spaces, then restart the server.';
     throw new AiServiceError(
-      `${keyInfo.formatIssue} Re-paste the key as one line with no spaces, then restart the server.`,
+      `${keyInfo.formatIssue} ${action}`,
       503,
       'AI_CONFIG_ERROR',
       'key_format_error'
@@ -418,8 +419,10 @@ export function getClient(): GoogleGenAI {
 
 export function getAiStatus(): {
   configured: boolean;
+  keyVar: 'GEMINI_API_KEY' | 'GOOGLE_GEMINI_API_KEY' | null;
   model: string;
   fallbackModel: string | null;
+  configMessage?: string;
   modelWarning?: string;
   fallbackModelWarning?: string;
   keyWarning?: string;
@@ -427,10 +430,18 @@ export function getAiStatus(): {
   const normalized = normalizeGeminiModelName(getRuntimeEnvVar('GEMINI_MODEL'), DEFAULT_GEMINI_MODEL);
   const fallback = normalizeFallbackGeminiModel(getRuntimeEnvVar('GEMINI_FALLBACK_MODEL'), normalized.model);
   const keyInfo = getGeminiKeyInfo();
+  const configured = keyInfo.configured;
+  const configMessage = configured
+    ? undefined
+    : isVercelRuntime()
+      ? 'The server could not find GEMINI_API_KEY (or GOOGLE_GEMINI_API_KEY). Add GEMINI_API_KEY in Vercel Project Settings -> Environment Variables for Production and Preview, then redeploy.'
+      : 'The server could not find GEMINI_API_KEY (or GOOGLE_GEMINI_API_KEY). Add it to the .env file in the project folder (or your host\'s environment variables), then restart the server. Real AI replies start working as soon as it is found.';
   return {
-    configured: Boolean(getGeminiApiKey()),
+    configured,
+    keyVar: keyInfo.varName,
     model: normalized.model,
     fallbackModel: fallback.model,
+    ...(configMessage ? { configMessage } : {}),
     ...(keyInfo.formatIssue ? { keyWarning: keyInfo.formatIssue } : {}),
     ...(normalized.invalidOverride
       ? {
@@ -722,7 +733,9 @@ export function classifyGeminiError(
   }
   if (isExpired) {
     return new AiServiceError(
-      'The GEMINI_API_KEY has expired. Create a new key in Google AI Studio, put it in your server environment, and restart the server.',
+      isVercelRuntime()
+        ? 'The GEMINI_API_KEY has expired. Update GEMINI_API_KEY in Vercel Project Settings -> Environment Variables and redeploy.'
+        : 'The GEMINI_API_KEY has expired. Create a new key in Google AI Studio, put it in your server environment, and restart the server.',
       502,
       'AI_AUTH_ERROR',
       'key_expired',
@@ -731,7 +744,9 @@ export function classifyGeminiError(
   }
   if (isInvalidKey) {
     return new AiServiceError(
-      'Google rejected the GEMINI_API_KEY this server is using (key not valid). If you recently changed the key, restart the server and make sure no older GEMINI_API_KEY is set in your shell/OS environment or on your host (run "npm run diagnose:gemini" to see which source is used).',
+      isVercelRuntime()
+        ? 'Google rejected the GEMINI_API_KEY configured on this Vercel deployment (key not valid). Update GEMINI_API_KEY in Vercel Project Settings -> Environment Variables for Production and Preview, ensure no extra quotes/spaces were pasted, and redeploy.'
+        : 'Google rejected the GEMINI_API_KEY this server is using (key not valid). If you recently changed the key, restart the server and make sure no older GEMINI_API_KEY is set in your shell/OS environment or on your host (run "npm run diagnose:gemini" to see which source is used).',
       502,
       'AI_AUTH_ERROR',
       'auth_error',
