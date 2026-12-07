@@ -1,3 +1,8 @@
+export const SESSION_COOKIE_NAME = 'buddy_session';
+export const AUTH_HEADER_NAME = 'Authorization';
+export const CSRF_HEADER_NAME = 'X-Requested-With';
+export const CSRF_HEADER_VALUE = 'BuddyElderAI';
+
 export type UserRole = 'senior' | 'caregiver' | 'admin';
 
 export type SupportedLanguage = 'en' | 'hi' | 'mr' | 'hinglish';

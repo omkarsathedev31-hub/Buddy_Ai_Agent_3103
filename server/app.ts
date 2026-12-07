@@ -15,7 +15,7 @@ import { runGeminiDiagnostics } from './ai-diagnostics.ts';
 import {
   clearSessionCookie,
   createSession,
-  deleteSessionByHash,
+  deleteSessionByToken,
   ensureDefaultSettings,
   extractCandidateTokens,
   hasAdminConfigured,
@@ -26,6 +26,7 @@ import {
   requireAuth,
   requireRole,
   resolveSessionForRequest,
+  rotateNearExpirySession,
   setSessionCookie,
   verifyAdminPasscode,
   verifyCsrf,
@@ -41,6 +42,7 @@ import {
   getRawEnvMessagingNumber,
   getRuntimeEnvSnapshot,
   getRuntimeEnvVar,
+  isRailwayRuntime,
   isVercelRuntime,
   JwtConfigError,
   normalizePhoneWithCountryCode,
@@ -176,8 +178,17 @@ function generateInviteCode(): string {
   return `BE-${suffix}`;
 }
 
+export const DEFAULT_ALLOWED_FRONTEND_ORIGINS: readonly string[] = [
+  'https://buddy-ai-agent-3103.vercel.app',
+];
+
 function normalizeOriginEntry(raw: string): string | null {
-  const cleaned = raw.trim().replace(/^["']+|["']+$/g, '').trim();
+  const cleaned = raw
+    .replace(/[\u200B-\u200D\u2060\uFEFF]/g, '')
+    .trim()
+    .replace(/^["'`]+|["'`]+$/g, '')
+    .trim()
+    .replace(/\/+$/, '');
   if (!cleaned) return null;
   try {
     const withScheme = /^[a-z]+:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
@@ -187,6 +198,56 @@ function normalizeOriginEntry(raw: string): string | null {
   } catch {
     return null;
   }
+}
+
+export function getConfiguredCorsOrigins(
+  env: Record<string, string | undefined> = getRuntimeEnvSnapshot()
+): { origins: string[]; wildcardPatterns: string[]; hasAllowedOriginsEnv: boolean } {
+  const configuredOrigins = new Set<string>(DEFAULT_ALLOWED_FRONTEND_ORIGINS);
+
+  for (const single of [
+    env.FRONTEND_URL,
+    env.APP_URL,
+    env.VERCEL_URL,
+    env.VERCEL_BRANCH_URL,
+    env.VERCEL_PROJECT_PRODUCTION_URL,
+  ]) {
+    if (!single) continue;
+    const norm = normalizeOriginEntry(single);
+    if (norm) configuredOrigins.add(norm);
+  }
+
+  if (env.NODE_ENV !== 'production') {
+    for (const devOrigin of [
+      'http://localhost:3000',
+      'http://127.0.0.1:3000',
+      'http://localhost:5173',
+      'http://127.0.0.1:5173',
+      'http://localhost:4173',
+      'http://127.0.0.1:4173',
+    ]) {
+      configuredOrigins.add(devOrigin);
+    }
+  }
+
+  const rawAllowed = (env.ALLOWED_ORIGINS ?? '').replace(/[\u200B-\u200D\u2060\uFEFF]/g, '').trim();
+  const wildcardPatterns: string[] = [];
+  for (const rawEntry of rawAllowed.split(/[\s,;]+/)) {
+    const clean = rawEntry.trim().replace(/^["'`]+|["'`]+$/g, '').trim();
+    if (!clean || clean === '*') continue;
+    if (clean.includes('*')) {
+      wildcardPatterns.push(clean);
+      continue;
+    }
+    const norm = normalizeOriginEntry(clean);
+    if (norm) configuredOrigins.add(norm);
+  }
+
+  return {
+    origins: Array.from(configuredOrigins),
+    wildcardPatterns,
+    hasAllowedOriginsEnv: rawAllowed.length > 0,
+  };
 }
 
 function matchesScopedWildcardOrigin(originUrl: URL, pattern: string): boolean {
@@ -244,45 +305,9 @@ export function isAllowedCorsOrigin(
   }
 
   const normalizedOrigin = parsedOrigin.origin.toLowerCase();
-  const configuredOrigins = new Set<string>();
+  const { origins, wildcardPatterns } = getConfiguredCorsOrigins(env);
 
-  for (const single of [
-    env.APP_URL,
-    env.VERCEL_URL,
-    env.VERCEL_BRANCH_URL,
-    env.VERCEL_PROJECT_PRODUCTION_URL,
-  ]) {
-    if (!single) continue;
-    const norm = normalizeOriginEntry(single);
-    if (norm) configuredOrigins.add(norm);
-  }
-
-  if (env.NODE_ENV !== 'production') {
-    for (const devOrigin of [
-      'http://localhost:3000',
-      'http://127.0.0.1:3000',
-      'http://localhost:5173',
-      'http://127.0.0.1:5173',
-      'http://localhost:4173',
-      'http://127.0.0.1:4173',
-    ]) {
-      configuredOrigins.add(devOrigin);
-    }
-  }
-
-  const wildcardPatterns: string[] = [];
-  for (const rawEntry of (env.ALLOWED_ORIGINS ?? '').split(/[\s,;]+/)) {
-    const clean = rawEntry.trim();
-    if (!clean || clean === '*') continue;
-    if (clean.includes('*')) {
-      wildcardPatterns.push(clean);
-      continue;
-    }
-    const norm = normalizeOriginEntry(clean);
-    if (norm) configuredOrigins.add(norm);
-  }
-
-  if (configuredOrigins.has(normalizedOrigin)) {
+  if (origins.includes(normalizedOrigin)) {
     return true;
   }
 
@@ -293,6 +318,17 @@ function parseJsonStringArray(raw: string): string[] {
   try {
     const parsed = JSON.parse(raw) as unknown;
     return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function parseJsonNumberArray(raw: string): number[] {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((x): x is number => typeof x === 'number' && Number.isFinite(x))
+      : [];
   } catch {
     return [];
   }
@@ -313,7 +349,8 @@ export function createApiRouter(): WebRouter {
       const rawForwardedHost = req.headers['x-forwarded-host'];
       const forwardedHost = typeof rawForwardedHost === 'string' ? rawForwardedHost.split(',')[0]?.trim() : undefined;
       const host = forwardedHost || req.headers.host || req.url.host;
-      originAllowed = isAllowedCorsOrigin(origin, host, getRuntimeEnvSnapshot());
+      const envSnapshot = getRuntimeEnvSnapshot();
+      originAllowed = isAllowedCorsOrigin(origin, host, envSnapshot);
       if (originAllowed) {
         res.setHeader('Access-Control-Allow-Origin', origin);
         res.setHeader('Access-Control-Allow-Credentials', 'true');
@@ -321,6 +358,13 @@ export function createApiRouter(): WebRouter {
         res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
         res.setHeader('Access-Control-Expose-Headers', 'Retry-After');
         res.setHeader('Access-Control-Max-Age', '86400');
+      } else {
+        console.warn('[Buddy CORS] Blocked origin:', {
+          origin,
+          method: req.method,
+          path: req.path,
+          hasAllowedOriginsEnv: Boolean(envSnapshot.ALLOWED_ORIGINS?.trim()),
+        });
       }
     }
 
@@ -339,10 +383,21 @@ export function createApiRouter(): WebRouter {
     await next();
   });
 
+  // Lightweight liveness probe for Railway / load balancers (never touches the database)
+  router.get('/health', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
+    res.status(200).json({ status: 'ok' });
+  });
+
   router.use('/api', verifyCsrf);
 
   // Non-destructive, single-flight PostgreSQL schema guard (instant no-op once verified)
-  router.use('/api', async (_req, _res, next) => {
+  router.use('/api', async (req, _res, next) => {
+    // Keep /api/health responsive on DB outage (it runs its own single checkDatabaseHealth query)
+    if (req.path === '/api/health') {
+      await next();
+      return;
+    }
     let db;
     try {
       db = getDb();
@@ -386,7 +441,11 @@ export function createApiRouter(): WebRouter {
       }
     }
 
-    const runtime = isVercelRuntime() ? 'vercel-serverless' : 'node';
+    const runtime = isVercelRuntime()
+      ? 'vercel-serverless'
+      : isRailwayRuntime()
+      ? 'railway-node'
+      : 'node';
     const uptimeSeconds =
       typeof process !== 'undefined' && typeof process.uptime === 'function'
         ? Math.floor(process.uptime())
@@ -546,7 +605,10 @@ export function createApiRouter(): WebRouter {
     }
 
     if (resolution.status !== 'valid') {
-      if (resolution.status !== 'missing' && hasSessionCookieHeader(req)) {
+      // Only clear the browser cookie when an account is explicitly deactivated;
+      // safe GET checks must not emit Max-Age=0 on stale cookies so a slow cold-start
+      // check can never race and wipe a brand-new login cookie set in another tab.
+      if (resolution.status === 'inactive' && hasSessionCookieHeader(req)) {
         clearSessionCookie(req, res);
       }
       res.json({
@@ -561,15 +623,26 @@ export function createApiRouter(): WebRouter {
       return;
     }
 
-    if (resolution.renewed && hasSessionCookieHeader(req)) {
-      setSessionCookie(req, res, resolution.token, Date.parse(resolution.expiresAt));
+    let responseToken = resolution.token;
+    let responseExpiresAt = resolution.expiresAt;
+    if (resolution.jwtNeedsRefresh) {
+      const rotated = await rotateNearExpirySession(
+        resolution.sessionId,
+        resolution.expiresAt,
+        resolution.user.id
+      );
+      responseToken = rotated.token;
+      responseExpiresAt = rotated.expiresAt;
+      setSessionCookie(req, res, responseToken, Date.parse(responseExpiresAt));
+    } else if (resolution.renewed && hasSessionCookieHeader(req)) {
+      setSessionCookie(req, res, responseToken, Date.parse(responseExpiresAt));
     }
 
     const settings = await ensureDefaultSettings(resolution.user.id);
     res.json({
       authenticated: true,
-      token: resolution.token,
-      expiresAt: resolution.expiresAt,
+      token: responseToken,
+      expiresAt: responseExpiresAt,
       user: resolution.user,
       settings,
       adminSetup,
@@ -618,16 +691,16 @@ export function createApiRouter(): WebRouter {
     const selectedLang: SupportedLanguage =
       language && ['en', 'hi', 'mr', 'hinglish'].includes(language) ? language : 'en';
 
-    if (!cleanEmail || !cleanEmail.includes('@')) {
+    if (!cleanEmail || !cleanEmail.includes('@') || cleanEmail.length > 254) {
       res.status(400).json({ error: 'Please enter a valid email address.' });
       return;
     }
-    if (!cleanName || cleanName.length < 2) {
-      res.status(400).json({ error: 'Please enter your full name.' });
+    if (!cleanName || cleanName.length < 2 || cleanName.length > 120) {
+      res.status(400).json({ error: 'Please enter your full name (2 to 120 characters).' });
       return;
     }
-    if (!password || password.length < 6) {
-      res.status(400).json({ error: 'Password must be at least 6 characters long.' });
+    if (!password || password.length < 6 || password.length > 128) {
+      res.status(400).json({ error: 'Password must be between 6 and 128 characters long.' });
       return;
     }
 
@@ -756,13 +829,25 @@ export function createApiRouter(): WebRouter {
       role: row.role,
     });
 
-    const settings = await ensureDefaultSettings(row.id);
-    const session = await createSession(row.id);
+    const normalizedUserId = String(row.id).trim();
+    const normalizedCreatedAt =
+      (row.created_at as unknown) instanceof Date
+        ? (row.created_at as unknown as Date).toISOString()
+        : typeof row.created_at === 'string' && row.created_at.trim()
+          ? row.created_at.trim()
+          : new Date().toISOString();
+    const normalizedLanguage: SupportedLanguage =
+      row.language && ['en', 'hi', 'mr', 'hinglish'].includes(row.language) ? row.language : 'en';
+    const normalizedName =
+      typeof row.name === 'string' && row.name.trim() ? row.name.trim() : row.email.split('@')[0] || 'User';
+
+    const settings = await ensureDefaultSettings(normalizedUserId);
+    const session = await createSession(normalizedUserId);
     setSessionCookie(req, res, session.token, Date.parse(session.expiresAt));
-    await recordAuditLog(row.id, 'user.login', 'sessions', { role: row.role });
+    await recordAuditLog(normalizedUserId, 'user.login', 'sessions', { role: row.role });
 
     logAuthDiagnostic('AUTH_RESPONSE_SENT', {
-      userId: row.id,
+      userId: normalizedUserId,
       role: row.role,
       sessionIdPrefix: session.sessionId.slice(0, 8),
       expiresAt: session.expiresAt,
@@ -772,14 +857,14 @@ export function createApiRouter(): WebRouter {
 
     res.json({
       user: {
-        id: row.id,
+        id: normalizedUserId,
         email: row.email,
-        name: row.name,
+        name: normalizedName,
         phone: row.phone,
         role: row.role,
-        language: row.language,
+        language: normalizedLanguage,
         is_active: true,
-        created_at: row.created_at,
+        created_at: normalizedCreatedAt,
       },
       settings,
       token: session.token,
@@ -1063,7 +1148,7 @@ export function createApiRouter(): WebRouter {
   router.post('/api/auth/logout', async (req: AuthenticatedRequest, res) => {
     try {
       for (const candidate of extractCandidateTokens(req)) {
-        await deleteSessionByHash(hashToken(candidate.token));
+        await deleteSessionByToken(candidate.token);
       }
     } catch {
       // Clear browser cookie even if session cleanup encounters an already-closed/missing row
@@ -1328,7 +1413,11 @@ export function createApiRouter(): WebRouter {
       req.user!.id,
     ]);
     if (!conv) {
-      res.status(404).json({ error: 'Conversation not found.' });
+      res.status(404).json({
+        success: false,
+        code: 'CONVERSATION_NOT_FOUND',
+        error: 'Conversation not found.',
+      });
       return;
     }
     const messages = await db.queryAll(
@@ -1369,6 +1458,18 @@ export function createApiRouter(): WebRouter {
         error: {
           code: 'INVALID_INPUT',
           message: 'Please type or speak a question first.',
+        },
+      });
+      return;
+    }
+
+    if (cleanMsg.length > 8000) {
+      res.status(400).json({
+        success: false,
+        code: 'INVALID_INPUT',
+        error: {
+          code: 'INVALID_INPUT',
+          message: 'Your message is too long. Please keep it under 8,000 characters.',
         },
       });
       return;
@@ -1661,7 +1762,11 @@ export function createApiRouter(): WebRouter {
       req.user!.id,
     ]);
     if (!conv) {
-      res.status(404).json({ error: 'Conversation not found.' });
+      res.status(404).json({
+        success: false,
+        code: 'CONVERSATION_NOT_FOUND',
+        error: 'Conversation not found.',
+      });
       return;
     }
     const now = new Date().toISOString();
@@ -1928,7 +2033,7 @@ export function createApiRouter(): WebRouter {
       progressRows.map((p) => [
         p.lesson_id,
         {
-          completedSteps: JSON.parse(p.completed_steps_json) as number[],
+          completedSteps: parseJsonNumberArray(p.completed_steps_json),
           isCompleted: Boolean(p.is_completed),
           lastStep: p.last_step,
           updatedAt: p.updated_at,
@@ -2187,7 +2292,7 @@ export function createApiRouter(): WebRouter {
       })),
       requests: requests.map((r) => ({
         ...r,
-        requestedPermissions: JSON.parse(r.requested_permissions_json),
+        requestedPermissions: parsePermissions(r.requested_permissions_json, r.requested_level),
       })),
       history,
     });
@@ -3322,10 +3427,12 @@ export function createApiRouter(): WebRouter {
       message,
     });
     if (!res.headersSent) {
+      const hideInternalError =
+        getRuntimeEnvVar('NODE_ENV') === 'production' || Boolean(getRuntimeEnvVar('VERCEL'));
       res.status(500).json({
         success: false,
         code: 'SERVER_ERROR',
-        error: getRuntimeEnvVar('NODE_ENV') === 'production' ? 'Unexpected server error.' : message,
+        error: hideInternalError ? 'Unexpected server error.' : message,
       });
     }
   });

@@ -7,6 +7,7 @@ import {
   checkBackendHealth,
   getApiBaseConfig,
   setAuthToken,
+  setOnSessionRecoveredHandler,
   setOnUnauthorizedHandler,
   type BackendHealthResponse,
 } from '../lib/api.ts';
@@ -78,6 +79,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [unreadCount, setUnreadCount] = useState(0);
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const authEpochRef = useRef(0);
+  const sessionAbortRef = useRef<AbortController | null>(null);
   const userRef = useRef<PublicUser | null>(null);
   userRef.current = user;
 
@@ -94,6 +96,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const refreshSession = useCallback(async () => {
+    sessionAbortRef.current?.abort();
+    const controller = new AbortController();
+    sessionAbortRef.current = controller;
     const epoch = ++authEpochRef.current;
     setLoading(true);
     const cfg = getApiBaseConfig();
@@ -119,25 +124,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         adminSetup: AdminSetupStatus;
         reason?: string;
         reasonDetail?: string;
-      }>('/api/auth/session'),
+      }>('/api/auth/session', { signal: controller.signal }),
     ]);
 
-    // Ignore stale session-check results if login/logout/another refresh superseded this call
-    if (authEpochRef.current !== epoch) {
+    // Ignore stale/aborted session-check results if login/logout/another refresh superseded this call
+    if (authEpochRef.current !== epoch || controller.signal.aborted) {
       return;
     }
 
     let healthErrorMsg: string | null = null;
     if (healthOutcome.status === 'fulfilled') {
       const healthDetails = healthOutcome.value;
-      const missingVercelJwt =
-        healthDetails.runtime === 'vercel-serverless' &&
-        healthDetails.auth &&
-        healthDetails.auth.jwtSecretConfigured === false;
-      if (missingVercelJwt) {
+      const missingProdJwt =
+        Boolean(healthDetails.auth) &&
+        healthDetails.auth?.jwtSecretConfigured === false &&
+        (healthDetails.runtime === 'vercel-serverless' || healthDetails.auth?.source === 'missing');
+      if (missingProdJwt) {
         healthErrorMsg =
           healthDetails.auth?.warning ||
-          'JWT_SECRET is not configured in Vercel Environment Variables. Add a permanent random secret and redeploy.';
+          'JWT_SECRET is not configured in production environment variables. Add a permanent random secret and redeploy.';
         setBackendHealth({
           status: 'degraded',
           error: healthErrorMsg,
@@ -197,6 +202,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     } else {
       const err = sessionOutcome.reason;
+      if (err instanceof ApiError && err.code === 'REQUEST_ABORTED') {
+        return;
+      }
       const isTransientServerFailure =
         err instanceof ApiError &&
         (err.status === 0 || err.status === 502 || err.status === 503 || err.status === 504);
@@ -233,11 +241,35 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setSessionNotice(msg || 'Your session expired. Please sign in again.');
       }
     });
-    return () => setOnUnauthorizedHandler(null);
+    setOnSessionRecoveredHandler(({ user: recoveredUser, settings: recoveredSettings }) => {
+      if (
+        recoveredUser &&
+        typeof recoveredUser === 'object' &&
+        'id' in recoveredUser &&
+        typeof (recoveredUser as { id?: unknown }).id === 'string'
+      ) {
+        const nextUser = recoveredUser as PublicUser;
+        if (!userRef.current || userRef.current.id !== nextUser.id) {
+          userRef.current = nextUser;
+          setUser(nextUser);
+          setGuestLanguage(nextUser.language);
+          if (recoveredSettings && typeof recoveredSettings === 'object') {
+            setSettings(recoveredSettings as UserSettings);
+          }
+        }
+      }
+    });
+    return () => {
+      setOnUnauthorizedHandler(null);
+      setOnSessionRecoveredHandler(null);
+    };
   }, []);
 
   useEffect(() => {
     void refreshSession();
+    return () => {
+      sessionAbortRef.current?.abort();
+    };
   }, [refreshSession]);
 
   useEffect(() => {
@@ -263,6 +295,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [settings]);
 
   const setAuthData = useCallback((nextUser: PublicUser, nextSettings: UserSettings, token?: string) => {
+    sessionAbortRef.current?.abort();
     authEpochRef.current += 1;
     bumpAuthGeneration();
     setAuthToken(token ?? null);
@@ -289,6 +322,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
 
   const logout = useCallback(async (options?: { skipServer?: boolean }) => {
+    sessionAbortRef.current?.abort();
     authEpochRef.current += 1;
     bumpAuthGeneration();
     userRef.current = null;

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Download, LogOut, MessageSquareHeart, Trash2, Volume2 } from 'lucide-react';
 import type {
   ContrastMode,
@@ -26,11 +26,29 @@ export function SettingsView() {
   const [fbSent, setFbSent] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
+  const savingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   useEffect(() => {
     setVoices(getAvailableVoices());
     if (isSpeechSynthesisSupported()) {
-      window.speechSynthesis.onvoiceschanged = () => setVoices(getAvailableVoices());
+      const handleVoicesChanged = () => setVoices(getAvailableVoices());
+      window.speechSynthesis.onvoiceschanged = handleVoicesChanged;
+      return () => {
+        if (window.speechSynthesis.onvoiceschanged === handleVoicesChanged) {
+          window.speechSynthesis.onvoiceschanged = null;
+        }
+        if (savingTimerRef.current) {
+          clearTimeout(savingTimerRef.current);
+          savingTimerRef.current = null;
+        }
+      };
     }
+    return () => {
+      if (savingTimerRef.current) {
+        clearTimeout(savingTimerRef.current);
+        savingTimerRef.current = null;
+      }
+    };
   }, []);
 
   if (!user || !settings) return null;
@@ -40,7 +58,8 @@ export function SettingsView() {
     try {
       await updateSettings(data);
       setSavingMsg(`${label} saved.`);
-      setTimeout(() => setSavingMsg(null), 2500);
+      if (savingTimerRef.current) clearTimeout(savingTimerRef.current);
+      savingTimerRef.current = setTimeout(() => setSavingMsg(null), 2500);
     } catch (err) {
       setErrorMsg(err instanceof ApiError ? err.message : `Unable to save ${label.toLowerCase()}.`);
     }

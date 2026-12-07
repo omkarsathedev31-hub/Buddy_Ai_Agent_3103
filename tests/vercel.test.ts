@@ -1655,3 +1655,936 @@ test('Auth regression: /api/auth/signup alias, proxy-quoted session cookie, and 
     await pglite.close();
   }
 });
+
+test('Auth regression: HTTPS logout clears both Partitioned and legacy unpartitioned cookies, and Bearer jwt_invalid_signature is not masked by a stale malformed cookie', async () => {
+  const pglite = new PGlite();
+  const pool = createPglitePoolAdapter(pglite);
+  const db = new PgDbClient(pool);
+
+  try {
+    await runPostgresMigrations(pool, { migrationsDir: path.resolve(process.cwd(), 'migrations') });
+    const secretA = 'primary-vercel-jwt-secret-key-at-least-32-chars!!';
+    const secretB = 'rotated-vercel-jwt-secret-key-at-least-32-chars!!';
+    const containerA = await startVercelTestServer(db, { JWT_SECRET: secretA });
+    const containerB = await startVercelTestServer(db, { JWT_SECRET: secretB });
+
+    try {
+      const email = `cookie-jar-${Date.now()}@example.com`;
+      const regRes = await fetch(`${containerA.baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'BuddyElderAI',
+          'X-Forwarded-Proto': 'https',
+        },
+        body: JSON.stringify({ name: 'Ramesh Rao', email, password: 'SafePassword!2026', role: 'senior' }),
+      });
+      assert.equal(regRes.status, 201);
+      const regJson = (await regRes.json()) as { token: string };
+
+      // Sending a Bearer JWT signed with secretA alongside a stale legacy opaque cookie to secretB
+      // must report jwt_invalid_signature (NOT get overwritten by jwt_malformed from the cookie).
+      const mismatchRes = await fetch(`${containerB.baseUrl}/api/auth/me`, {
+        headers: {
+          Authorization: `Bearer ${regJson.token}`,
+          Cookie: 'buddy_session=legacy-opaque-token-without-dots',
+          'X-Forwarded-Proto': 'https',
+        },
+      });
+      assert.equal(mismatchRes.status, 401);
+      const mismatchJson = (await mismatchRes.json()) as { code: string; reason: string; error: string };
+      assert.equal(mismatchJson.code, 'SESSION_NOT_FOUND');
+      assert.equal(mismatchJson.reason, 'jwt_invalid_signature');
+      assert.match(mismatchJson.error, /JWT_SECRET/);
+
+      // Protected 401 must NOT emit Set-Cookie Max-Age=0 (prevents racing and wiping a newer login cookie in another tab)
+      const mismatchCookies =
+        typeof mismatchRes.headers.getSetCookie === 'function'
+          ? mismatchRes.headers.getSetCookie()
+          : mismatchRes.headers.get('set-cookie')
+            ? [mismatchRes.headers.get('set-cookie')!]
+            : [];
+      assert.equal(
+        mismatchCookies.length,
+        0,
+        `Expected 401 requireAuth to leave cookie jar untouched, got: ${JSON.stringify(mismatchCookies)}`
+      );
+
+      // Logout revokes the session over HTTPS and clears BOTH Partitioned and legacy unpartitioned cookie jars
+      const logoutRes = await fetch(`${containerA.baseUrl}/api/auth/logout`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${regJson.token}`,
+          'X-Requested-With': 'BuddyElderAI',
+          'X-Forwarded-Proto': 'https',
+        },
+      });
+      assert.equal(logoutRes.status, 200);
+      const logoutClears =
+        typeof logoutRes.headers.getSetCookie === 'function'
+          ? logoutRes.headers.getSetCookie()
+          : [logoutRes.headers.get('set-cookie') ?? ''];
+      assert.equal(logoutClears.length, 2);
+      assert.ok(
+        logoutClears.some((h) => h.includes('buddy_session=') && h.includes('Max-Age=0') && h.includes('Partitioned')),
+        `Expected Partitioned clear cookie on logout, got: ${JSON.stringify(logoutClears)}`
+      );
+      assert.ok(
+        logoutClears.some((h) => h.includes('buddy_session=') && h.includes('Max-Age=0') && !h.includes('Partitioned')),
+        `Expected legacy unpartitioned clear cookie on logout, got: ${JSON.stringify(logoutClears)}`
+      );
+    } finally {
+      for (const srv of [containerA.server, containerB.server]) {
+        srv.closeAllConnections?.();
+        await new Promise<void>((resolve) => srv.close(() => resolve()));
+      }
+    }
+  } finally {
+    await pglite.close();
+  }
+});
+
+test('Frontend apiRequest recovers from stale Bearer 401 via /api/auth/session, never logs out on 503/network failure, and logs out only on confirmed invalid session', async () => {
+  const { apiRequest, setAuthToken, setOnUnauthorizedHandler, ApiError } = await import('../src/lib/api.ts');
+  const originalFetch = globalThis.fetch;
+  const logoutReasons: string[] = [];
+
+  try {
+    setOnUnauthorizedHandler((msg) => logoutReasons.push(msg));
+
+    // 1. Stale Bearer token replaced seamlessly when cookie-backed /api/auth/session has fresher token
+    setAuthToken('stale-tab-token');
+    let convCalls = 0;
+    let recoveryCalls = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/auth/session')) {
+        recoveryCalls += 1;
+        const authHdr = (init?.headers as Record<string, string> | undefined)?.Authorization;
+        assert.equal(authHdr, undefined, 'Recovery call must rely on cookie, not rejected Bearer token');
+        return new Response(JSON.stringify({ authenticated: true, token: 'fresh-cookie-token' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      convCalls += 1;
+      const authHdr = (init?.headers as Record<string, string> | undefined)?.Authorization;
+      if (authHdr === 'Bearer fresh-cookie-token') {
+        return new Response(JSON.stringify({ conversations: [{ id: 'c1', title: 'Recovered Chat' }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(
+        JSON.stringify({ success: false, code: 'SESSION_NOT_FOUND', error: 'Session not found or expired. Please sign in again.' }),
+        { status: 401, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const recovered = await apiRequest<{ conversations: Array<{ id: string }> }>('/api/ai/conversations');
+    assert.equal(recovered.conversations[0]?.id, 'c1');
+    assert.equal(recoveryCalls, 1);
+    assert.equal(convCalls, 2);
+    assert.equal(logoutReasons.length, 0);
+
+    // 2. Transient 503 during /api/auth/session recovery does NOT trigger false logout
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/auth/session')) {
+        return new Response(
+          JSON.stringify({ success: false, code: 'DATABASE_ERROR', error: 'Database temporarily waking up.' }),
+          { status: 503, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({ success: false, code: 'SESSION_NOT_FOUND', error: 'Session not found or expired. Please sign in again.' }),
+        { status: 401, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    await assert.rejects(
+      () => apiRequest('/api/ai/conversations'),
+      (err: unknown) => err instanceof ApiError && err.status === 503 && err.code === 'DATABASE_ERROR'
+    );
+    assert.equal(logoutReasons.length, 0);
+
+    // 3. Direct 500/503 or network error never triggers logout
+    globalThis.fetch = (async () => {
+      throw new TypeError('Failed to fetch');
+    }) as typeof fetch;
+    await assert.rejects(
+      () => apiRequest('/api/ai/conversations'),
+      (err: unknown) => err instanceof ApiError && err.status === 0
+    );
+    assert.equal(logoutReasons.length, 0);
+
+    // 4. Confirmed unauthenticated session invokes onUnauthorizedHandler once
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/auth/session')) {
+        return new Response(JSON.stringify({ authenticated: false, reason: 'not_found' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(
+        JSON.stringify({ success: false, code: 'SESSION_NOT_FOUND', error: 'Session not found or expired. Please sign in again.' }),
+        { status: 401, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    await assert.rejects(
+      () => apiRequest('/api/ai/conversations'),
+      (err: unknown) => err instanceof ApiError && err.status === 401
+    );
+    assert.equal(logoutReasons.length, 1);
+  } finally {
+    setOnUnauthorizedHandler(null);
+    setAuthToken(null);
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Multi-user conversation isolation, structured CONVERSATION_NOT_FOUND, multi-tab persistence, and JWT iss/aud verification', async () => {
+  const { signAuthJwt, verifyAuthJwt, JWT_ISSUER, JWT_AUDIENCE } = await import('../server/auth.ts');
+  const pglite = new PGlite();
+  const pool = createPglitePoolAdapter(pglite);
+  const db = new PgDbClient(pool);
+
+  try {
+    await runPostgresMigrations(pool, { migrationsDir: path.resolve(process.cwd(), 'migrations') });
+    const sharedSecret = 'isolation-test-vercel-jwt-secret-key-at-least-32-chars!!';
+
+    // JWT iss/aud check: default claims pass, forged iss/aud rejected
+    await runWithRuntimeEnv({ VERCEL: '1', JWT_SECRET: sharedSecret }, async () => {
+      const now = Math.floor(Date.now() / 1000);
+      const validTok = signAuthJwt({ sub: 'u1', email: 'u1@example.com', role: 'senior', jti: 's1', iat: now, exp: now + 3600 });
+      const checkOk = verifyAuthJwt(validTok);
+      assert.equal(checkOk.valid, true);
+      if (checkOk.valid) {
+        assert.equal(checkOk.payload.iss, JWT_ISSUER);
+        assert.equal(checkOk.payload.aud, JWT_AUDIENCE);
+      }
+
+      const badIssTok = signAuthJwt({
+        sub: 'u1',
+        email: 'u1@example.com',
+        role: 'senior',
+        jti: 's1',
+        iat: now,
+        exp: now + 3600,
+        iss: 'wrong-issuer',
+      });
+      const checkBad = verifyAuthJwt(badIssTok);
+      assert.deepEqual(checkBad, { valid: false, reason: 'invalid' });
+    });
+
+    const containerA = await startVercelTestServer(db, { JWT_SECRET: sharedSecret });
+    const containerB = await startVercelTestServer(db, { JWT_SECRET: sharedSecret });
+    try {
+      const makeUser = async (tag: string) => {
+        const res = await fetch(`${containerA.baseUrl}/api/auth/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'BuddyElderAI' },
+          body: JSON.stringify({
+            name: `User ${tag}`,
+            email: `iso-${tag}-${Date.now()}@example.com`,
+            password: 'SafePassword!2026',
+            role: 'senior',
+          }),
+        });
+        assert.equal(res.status, 201);
+        const cookie = (res.headers.get('set-cookie') ?? '').split(';')[0];
+        const json = (await res.json()) as { token: string; user: { id: string } };
+        return { token: json.token, userId: json.user.id, cookie };
+      };
+
+      const userA = await makeUser('A');
+      const userB = await makeUser('B');
+
+      // User A creates a conversation on Container A
+      const convRes = await fetch(`${containerA.baseUrl}/api/ai/conversations`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${userA.token}`,
+          'X-Requested-With': 'BuddyElderAI',
+        },
+        body: JSON.stringify({ title: 'Private Health Chat', language: 'en' }),
+      });
+      assert.equal(convRes.status, 201);
+      const convId = ((await convRes.json()) as { conversation: { id: string } }).conversation.id;
+
+      // Second tab (cookie-only) on Container B sees User A's conversation
+      const tab2Session = await fetch(`${containerB.baseUrl}/api/auth/session`, {
+        headers: { Cookie: userA.cookie },
+      });
+      assert.equal(tab2Session.status, 200);
+      assert.equal(((await tab2Session.json()) as { authenticated: boolean }).authenticated, true);
+
+      const tab2Convs = await fetch(`${containerB.baseUrl}/api/ai/conversations`, {
+        headers: { Cookie: userA.cookie },
+      });
+      assert.equal(tab2Convs.status, 200);
+      assert.ok(((await tab2Convs.json()) as { conversations: Array<{ id: string }> }).conversations.some((c) => c.id === convId));
+
+      // User B CANNOT read, clear, or message User A's conversation (404 CONVERSATION_NOT_FOUND, never 200 or 401)
+      const bRead = await fetch(`${containerB.baseUrl}/api/ai/conversations/${convId}/messages`, {
+        headers: { Authorization: `Bearer ${userB.token}` },
+      });
+      assert.equal(bRead.status, 404);
+      assert.equal(((await bRead.json()) as { code: string }).code, 'CONVERSATION_NOT_FOUND');
+
+      const bClear = await fetch(`${containerB.baseUrl}/api/ai/conversations/${convId}/clear`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${userB.token}`, 'X-Requested-With': 'BuddyElderAI' },
+      });
+      assert.equal(bClear.status, 404);
+      assert.equal(((await bClear.json()) as { code: string }).code, 'CONVERSATION_NOT_FOUND');
+
+      // User B delete attempt leaves User A's conversation untouched
+      await fetch(`${containerB.baseUrl}/api/ai/conversations/${convId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${userB.token}`, 'X-Requested-With': 'BuddyElderAI' },
+      });
+      const aStillThere = await fetch(`${containerB.baseUrl}/api/ai/conversations/${convId}/messages`, {
+        headers: { Authorization: `Bearer ${userA.token}` },
+      });
+      assert.equal(aStillThere.status, 200);
+    } finally {
+      for (const srv of [containerA.server, containerB.server]) {
+        srv.closeAllConnections?.();
+        await new Promise<void>((resolve) => srv.close(() => resolve()));
+      }
+    }
+  } finally {
+    await pglite.close();
+  }
+});
+
+test('Near-expiry JWT rotation extends active session with grace window, GET /api/auth/session does not wipe concurrent cookies, ensureDefaultSettings is concurrency-safe, and onSessionRecovered syncs user', async () => {
+  const { signAuthJwt, hashToken, ensureDefaultSettings } = await import('../server/auth.ts');
+  const { runWithDb } = await import('../server/db.ts');
+  const { apiRequest, setAuthToken, setOnSessionRecoveredHandler, setOnUnauthorizedHandler } = await import(
+    '../src/lib/api.ts'
+  );
+  const pglite = new PGlite();
+  const pool = createPglitePoolAdapter(pglite);
+  const db = new PgDbClient(pool);
+
+  try {
+    await runPostgresMigrations(pool, { migrationsDir: path.resolve(process.cwd(), 'migrations') });
+    const sharedSecret = 'rotation-grace-window-test-jwt-secret-key-32-chars-min!!';
+    const containerA = await startVercelTestServer(db, { JWT_SECRET: sharedSecret });
+    const containerB = await startVercelTestServer(db, { JWT_SECRET: sharedSecret });
+
+    try {
+      // 1. Stale cookie on GET /api/auth/session must NOT emit Set-Cookie Max-Age=0
+      const staleCheck = await fetch(`${containerA.baseUrl}/api/auth/session`, {
+        headers: { Cookie: 'buddy_session=stale-expired-cookie', 'X-Forwarded-Proto': 'https' },
+      });
+      assert.equal(staleCheck.status, 200);
+      assert.equal(((await staleCheck.json()) as { authenticated: boolean }).authenticated, false);
+      assert.equal(staleCheck.headers.get('set-cookie'), null);
+
+      // 2. Register user -> normal refresh (>3.5 days left) does NOT rotate or create extra session rows
+      const regRes = await fetch(`${containerA.baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'BuddyElderAI' },
+        body: JSON.stringify({
+          name: 'Asha Patel',
+          email: `rotate-${Date.now()}@example.com`,
+          password: 'SafePassword!2026',
+          role: 'senior',
+        }),
+      });
+      assert.equal(regRes.status, 201);
+      const regJson = (await regRes.json()) as { token: string; user: { id: string; email: string } };
+      const regCookie = (regRes.headers.get('set-cookie') ?? '').split(';')[0];
+
+      const normalRefresh = await fetch(`${containerB.baseUrl}/api/auth/session`, {
+        headers: { Cookie: regCookie },
+      });
+      assert.equal(normalRefresh.status, 200);
+      const normalRefreshJson = (await normalRefresh.json()) as { authenticated: boolean; token: string };
+      assert.equal(normalRefreshJson.authenticated, true);
+      assert.equal(normalRefreshJson.token, regJson.token);
+      const countAfterNormal = await db.queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM sessions WHERE user_id = ?`,
+        [regJson.user.id]
+      );
+      assert.equal(Number(countAfterNormal?.cnt), 1);
+
+      // 3. Seed a valid JWT with < 2 days remaining -> GET /api/auth/session rotates to a fresh 7-day JWT
+      // while keeping the old token working during the 5-minute grace window for concurrent requests.
+      const nearSessionId = 'near-exp-session-id-1';
+      const nowSec = Math.floor(Date.now() / 1000);
+      const nearExpSec = nowSec + 24 * 60 * 60; // 1 day left (< 3.5 days threshold)
+      const nearExpIso = new Date(nearExpSec * 1000).toISOString();
+      const nearToken = await runWithRuntimeEnv({ VERCEL: '1', JWT_SECRET: sharedSecret }, async () =>
+        signAuthJwt({
+          sub: regJson.user.id,
+          email: regJson.user.email,
+          role: 'senior',
+          jti: nearSessionId,
+          iat: nowSec - 6 * 24 * 60 * 60,
+          exp: nearExpSec,
+        })
+      );
+      await db.execute(
+        `INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?)`,
+        [nearSessionId, regJson.user.id, hashToken(nearToken), nearExpIso, new Date().toISOString()]
+      );
+
+      const rotatedRes = await fetch(`${containerB.baseUrl}/api/auth/session`, {
+        headers: { Cookie: `buddy_session=${nearToken}`, 'X-Forwarded-Proto': 'https' },
+      });
+      assert.equal(rotatedRes.status, 200);
+      const rotatedCookie = rotatedRes.headers.get('set-cookie') ?? '';
+      assert.ok(rotatedCookie.includes('buddy_session='));
+      const rotatedJson = (await rotatedRes.json()) as { authenticated: boolean; token: string; expiresAt: string };
+      assert.equal(rotatedJson.authenticated, true);
+      assert.notEqual(rotatedJson.token, nearToken);
+      assert.ok(Date.parse(rotatedJson.expiresAt) - Date.now() > 6 * 24 * 60 * 60 * 1000);
+
+      // Both the new token AND the in-flight old token (grace window) work on Container A
+      const newTokCheck = await fetch(`${containerA.baseUrl}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${rotatedJson.token}` },
+      });
+      assert.equal(newTokCheck.status, 200);
+      const graceOldCheck = await fetch(`${containerA.baseUrl}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${nearToken}` },
+      });
+      assert.equal(graceOldCheck.status, 200);
+
+      // 4. ensureDefaultSettings handles concurrent inserts safely (ON CONFLICT DO NOTHING)
+      await db.execute(`DELETE FROM user_settings WHERE user_id = ?`, [regJson.user.id]);
+      const [s1, s2] = await runWithDb(db, () =>
+        Promise.all([ensureDefaultSettings(regJson.user.id), ensureDefaultSettings(regJson.user.id)])
+      );
+      assert.equal(s1.user_id, regJson.user.id);
+      assert.equal(s2.user_id, regJson.user.id);
+
+      // 5. Frontend onSessionRecoveredHandler syncs switched user across tabs on 401 recovery
+      const origFetch = globalThis.fetch;
+      const recoveredUsers: string[] = [];
+      try {
+        setAuthToken('old-tab-user-a-token');
+        setOnUnauthorizedHandler(() => {
+          throw new Error('Should not trigger unauthorized logout when session recovers');
+        });
+        setOnSessionRecoveredHandler(({ user }) => {
+          recoveredUsers.push((user as { id?: string } | undefined)?.id ?? '');
+        });
+        globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          if (url.endsWith('/api/auth/session')) {
+            return new Response(
+              JSON.stringify({
+                authenticated: true,
+                token: 'new-tab-user-b-token',
+                user: { id: 'user-b-id', email: 'b@example.com', name: 'User B', role: 'senior', language: 'en' },
+                settings: { user_id: 'user-b-id', onboarding_completed: true },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+          const authHdr = (init?.headers as Record<string, string> | undefined)?.Authorization;
+          if (authHdr === 'Bearer new-tab-user-b-token') {
+            return new Response(JSON.stringify({ conversations: [] }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify({ success: false, code: 'SESSION_NOT_FOUND', error: 'Expired' }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }) as typeof fetch;
+
+        await apiRequest('/api/ai/conversations');
+        assert.deepEqual(recoveredUsers, ['user-b-id']);
+      } finally {
+        setOnSessionRecoveredHandler(null);
+        setOnUnauthorizedHandler(null);
+        setAuthToken(null);
+        globalThis.fetch = origFetch;
+      }
+    } finally {
+      for (const srv of [containerA.server, containerB.server]) {
+        srv.closeAllConnections?.();
+        await new Promise<void>((resolve) => srv.close(() => resolve()));
+      }
+    }
+  } finally {
+    await pglite.close();
+  }
+});
+
+test('Production NODE_ENV=production fails closed without random JWT_SECRET and wrong HTTP methods return 405 JSON with Allow header', async () => {
+  const { getJwtSecret, getJwtConfigStatus, JwtConfigError } = await import('../server/env.ts');
+
+  await runWithRuntimeEnv(
+    { NODE_ENV: 'production', VERCEL: '', VERCEL_ENV: '', VERCEL_URL: '', JWT_SECRET: '', AUTH_JWT_SECRET: '' },
+    async () => {
+      const cfg = getJwtConfigStatus();
+      assert.equal(cfg.configured, false);
+      assert.equal(cfg.source, 'missing');
+      assert.throws(() => getJwtSecret(), (err: unknown) => err instanceof JwtConfigError && err.code === 'JWT_SECRET_MISSING');
+    }
+  );
+
+  await runWithRuntimeEnv(
+    { NODE_ENV: 'production', VERCEL: '', JWT_SECRET: 'short-key', AUTH_JWT_SECRET: '' },
+    async () => {
+      assert.throws(() => getJwtSecret(), (err: unknown) => err instanceof JwtConfigError && err.code === 'JWT_SECRET_MISSING');
+    }
+  );
+
+  const pglite = new PGlite();
+  const pool = createPglitePoolAdapter(pglite);
+  const db = new PgDbClient(pool);
+  try {
+    await runPostgresMigrations(pool, { migrationsDir: path.resolve(process.cwd(), 'migrations') });
+    const srv = await startVercelTestServer(db, {
+      JWT_SECRET: 'method-not-allowed-test-jwt-secret-key-32-chars!!',
+    });
+    try {
+      const wrongMethod = await fetch(`${srv.baseUrl}/api/auth/login`, { method: 'GET' });
+      assert.equal(wrongMethod.status, 405);
+      assert.ok((wrongMethod.headers.get('allow') || '').includes('POST'));
+      const json = (await wrongMethod.json()) as { success: boolean; code: string };
+      assert.equal(json.success, false);
+      assert.equal(json.code, 'METHOD_NOT_ALLOWED');
+    } finally {
+      srv.server.closeAllConnections?.();
+      await new Promise<void>((resolve) => srv.server.close(() => resolve()));
+    }
+  } finally {
+    await pglite.close();
+  }
+});
+
+test('Audit regressions: shared cookie constant, GET exponential backoff retry, safe JSON parsing, input length caps, and production error redaction', async () => {
+  const shared = await import('../shared/types.ts');
+  const serverAuth = await import('../server/auth.ts');
+  const clientApi = await import('../src/lib/api.ts');
+  const { WebRouter } = await import('../server/router.ts');
+
+  // 1. Single shared cookie constant across shared, server, and client modules
+  assert.equal(shared.SESSION_COOKIE_NAME, 'buddy_session');
+  assert.equal(serverAuth.SESSION_COOKIE_NAME, shared.SESSION_COOKIE_NAME);
+  assert.equal(clientApi.SESSION_COOKIE_NAME, shared.SESSION_COOKIE_NAME);
+
+  // 2. Exponential backoff retry on transient GET 503/network; no retry on POST, 404, or JWT_SECRET_MISSING
+  const originalFetch = globalThis.fetch;
+  try {
+    let getAttempts = 0;
+    globalThis.fetch = (async () => {
+      getAttempts += 1;
+      if (getAttempts === 1) {
+        return new Response(JSON.stringify({ success: false, code: 'DATABASE_UNAVAILABLE', error: 'Busy' }), {
+          status: 503,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (getAttempts === 2) {
+        throw new TypeError('Failed to fetch');
+      }
+      return new Response(JSON.stringify({ ok: true, attempt: getAttempts }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const okRes = await clientApi.apiRequest<{ ok: boolean; attempt: number }>('/api/ai/conversations', {
+      retryBaseDelayMs: 5,
+    });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.attempt, 3);
+    assert.equal(getAttempts, 3);
+
+    // Exhausting all 3 retries means 1 initial + 3 retries = 4 total attempts
+    let exhaustedAttempts = 0;
+    globalThis.fetch = (async () => {
+      exhaustedAttempts += 1;
+      return new Response(JSON.stringify({ success: false, error: 'Bad gateway' }), {
+        status: 502,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+    await assert.rejects(
+      () => clientApi.apiRequest('/api/ai/conversations', { retryBaseDelayMs: 1 }),
+      (err: unknown) => err instanceof clientApi.ApiError && err.status === 502
+    );
+    assert.equal(exhaustedAttempts, 4);
+
+    // Non-retryable 503 JWT_SECRET_MISSING fails on first attempt
+    let jwtErrAttempts = 0;
+    globalThis.fetch = (async () => {
+      jwtErrAttempts += 1;
+      return new Response(
+        JSON.stringify({ success: false, code: 'JWT_SECRET_MISSING', error: 'JWT secret missing' }),
+        { status: 503, headers: { 'content-type': 'application/json' } }
+      );
+    }) as typeof fetch;
+    await assert.rejects(
+      () => clientApi.apiRequest('/api/ai/conversations', { retryBaseDelayMs: 1 }),
+      (err: unknown) => err instanceof clientApi.ApiError && err.code === 'JWT_SECRET_MISSING'
+    );
+    assert.equal(jwtErrAttempts, 1);
+
+    // POST mutation does not retry transient 503 automatically
+    let postAttempts = 0;
+    globalThis.fetch = (async () => {
+      postAttempts += 1;
+      return new Response(JSON.stringify({ success: false, error: 'Temp error' }), {
+        status: 503,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+    await assert.rejects(
+      () => clientApi.apiRequest('/api/ai/conversations', { method: 'POST', body: { title: 'x' }, retryBaseDelayMs: 1 }),
+      (err: unknown) => err instanceof clientApi.ApiError && err.status === 503
+    );
+    assert.equal(postAttempts, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // 3. WebRouter fallback redacts internal error messages in production
+  await runWithRuntimeEnv({ NODE_ENV: 'production' }, async () => {
+    const r = new WebRouter();
+    r.get('/api/boom', () => {
+      throw new Error('secret-internal-sql-fragment');
+    });
+    const res = await r.handle(new Request('http://127.0.0.1/api/boom'));
+    assert.equal(res.status, 500);
+    const body = (await res.json()) as { error: string; code: string };
+    assert.equal(body.code, 'SERVER_ERROR');
+    assert.equal(body.error, 'Unexpected server error.');
+  });
+
+  // 4. Corrupt JSON in lesson_progress / permission_requests + input length caps
+  const pglite = new PGlite();
+  const pool = createPglitePoolAdapter(pglite);
+  const db = new PgDbClient(pool);
+  try {
+    await runPostgresMigrations(pool, { migrationsDir: path.resolve(process.cwd(), 'migrations') });
+    const srv = await startVercelTestServer(db, {
+      JWT_SECRET: 'audit-regression-test-jwt-secret-key-32-chars-min!!',
+    });
+    try {
+      // Oversized email, name, and password rejected with 400
+      const badEmail = await fetch(`${srv.baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'BuddyElderAI' },
+        body: JSON.stringify({
+          name: 'Valid Name',
+          email: `${'a'.repeat(250)}@example.com`,
+          password: 'SafePassword!2026',
+        }),
+      });
+      assert.equal(badEmail.status, 400);
+
+      const badName = await fetch(`${srv.baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'BuddyElderAI' },
+        body: JSON.stringify({
+          name: 'N'.repeat(121),
+          email: 'valid-cap@example.com',
+          password: 'SafePassword!2026',
+        }),
+      });
+      assert.equal(badName.status, 400);
+
+      const badPass = await fetch(`${srv.baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'BuddyElderAI' },
+        body: JSON.stringify({
+          name: 'Valid Name',
+          email: 'valid-cap2@example.com',
+          password: 'P'.repeat(129),
+        }),
+      });
+      assert.equal(badPass.status, 400);
+
+      // Register senior and caregiver
+      const seniorReg = await fetch(`${srv.baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'BuddyElderAI' },
+        body: JSON.stringify({
+          name: 'Corrupt Json Senior',
+          email: 'corrupt-senior@example.com',
+          password: 'SafePassword!2026',
+          role: 'senior',
+        }),
+      });
+      assert.equal(seniorReg.status, 201);
+      const seniorJson = (await seniorReg.json()) as { token: string; user: { id: string } };
+
+      const cgReg = await fetch(`${srv.baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'BuddyElderAI' },
+        body: JSON.stringify({
+          name: 'Corrupt Json Caregiver',
+          email: 'corrupt-cg@example.com',
+          password: 'SafePassword!2026',
+          role: 'caregiver',
+        }),
+      });
+      assert.equal(cgReg.status, 201);
+      const cgJson = (await cgReg.json()) as { user: { id: string } };
+
+      // Insert corrupted JSON rows directly into lesson_progress and permission_requests
+      const now = new Date().toISOString();
+      await db.execute(
+        `INSERT INTO lesson_progress (id, user_id, lesson_id, completed_steps_json, is_completed, last_step, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        ['lp-corrupt', seniorJson.user.id, 'lesson-scam-safety', '{broken-json', 0, 1, now]
+      );
+      await db.execute(
+        `INSERT INTO caregiver_links (id, senior_id, caregiver_id, relationship, invite_code, status, sharing_level, permissions_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ['cl-corrupt', seniorJson.user.id, cgJson.user.id, 'Family', 'INV999', 'active', 'balanced', '{}', now, now]
+      );
+      await db.execute(
+        `INSERT INTO permission_requests (id, link_id, senior_id, caregiver_id, requested_level, requested_permissions_json, reason, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ['pr-corrupt', 'cl-corrupt', seniorJson.user.id, cgJson.user.id, 'balanced', 'not-valid-json[', 'Check-in', 'pending', now]
+      );
+
+      // GET /api/lessons survives corrupted JSON
+      const lessonsRes = await fetch(`${srv.baseUrl}/api/lessons`, {
+        headers: { Authorization: `Bearer ${seniorJson.token}` },
+      });
+      assert.equal(lessonsRes.status, 200);
+      const lessonsData = (await lessonsRes.json()) as { lessons: Array<{ id: string; progress: { completedSteps: number[] } }> };
+      assert.ok(Array.isArray(lessonsData.lessons));
+
+      // GET /api/permissions survives corrupted JSON
+      const permsRes = await fetch(`${srv.baseUrl}/api/permissions`, {
+        headers: { Authorization: `Bearer ${seniorJson.token}` },
+      });
+      assert.equal(permsRes.status, 200);
+      const permsData = (await permsRes.json()) as { requests: Array<{ requestedPermissions: Record<string, boolean> }> };
+      assert.equal(permsData.requests.length, 1);
+      assert.equal(typeof permsData.requests[0].requestedPermissions, 'object');
+
+      // Oversized AI message (> 8000 chars) returns 400 INVALID_INPUT
+      const convRes = await fetch(`${srv.baseUrl}/api/ai/conversations`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${seniorJson.token}`,
+          'X-Requested-With': 'BuddyElderAI',
+        },
+        body: JSON.stringify({ title: 'Length Check' }),
+      });
+      assert.equal(convRes.status, 201);
+      const convId = ((await convRes.json()) as { conversation: { id: string } }).conversation.id;
+
+      const longMsgRes = await fetch(`${srv.baseUrl}/api/ai/conversations/${convId}/messages`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${seniorJson.token}`,
+          'X-Requested-With': 'BuddyElderAI',
+        },
+        body: JSON.stringify({ message: 'x'.repeat(8001) }),
+      });
+      assert.equal(longMsgRes.status, 400);
+      const longMsgJson = (await longMsgRes.json()) as { code: string };
+      assert.equal(longMsgJson.code, 'INVALID_INPUT');
+    } finally {
+      srv.server.closeAllConnections?.();
+      await new Promise<void>((resolve) => srv.server.close(() => resolve()));
+    }
+  } finally {
+    await pglite.close();
+  }
+});
+
+test('Railway + Vercel deployment: DB-independent GET /health, CORS origin parsing & blocked-origin warning, Supabase SSL, railway.json, and 413 body limit', async () => {
+  const { createApiRouter, isAllowedCorsOrigin } = await import('../server/app.ts');
+  const { createNodeRequestListener } = await import('../server/node-app.ts');
+  const { describePostgresConnection } = await import('../server/pg-db.ts');
+  const { isRailwayRuntime, isProductionRuntime } = await import('../server/env.ts');
+  const { getDb, DatabaseConfigError } = await import('../server/db.ts');
+  const { resolveApiBase, buildApiUrl } = await import('../src/lib/api.ts');
+
+  // 1. railway.json configures /health check and npm start
+  const railwayCfg = JSON.parse(
+    fs.readFileSync(path.resolve(process.cwd(), 'railway.json'), 'utf8')
+  ) as { deploy?: { startCommand?: string; healthcheckPath?: string } };
+  assert.equal(railwayCfg.deploy?.startCommand, 'npm start');
+  assert.equal(railwayCfg.deploy?.healthcheckPath, '/health');
+
+  // 2. Frontend resolveApiBase + buildApiUrl strips trailing slashes and never creates double slashes
+  const splitBase = resolveApiBase(
+    'https://buddyaiagent3103-production.up.railway.app///',
+    { protocol: 'https:', hostname: 'buddy-ai-agent-3103.vercel.app', origin: 'https://buddy-ai-agent-3103.vercel.app' },
+    false
+  );
+  assert.equal(splitBase.configError, undefined);
+  assert.equal(splitBase.baseUrl, 'https://buddyaiagent3103-production.up.railway.app');
+  assert.equal(
+    buildApiUrl(splitBase.baseUrl, '/api/auth/login'),
+    'https://buddyaiagent3103-production.up.railway.app/api/auth/login'
+  );
+
+  // 3. CORS: exact Vercel origin allowed even if ALLOWED_ORIGINS is empty; parses trailing slashes/spaces/BOM/case; blocks localhost in prod
+  assert.equal(
+    isAllowedCorsOrigin(
+      'https://buddy-ai-agent-3103.vercel.app',
+      'buddyaiagent3103-production.up.railway.app',
+      { NODE_ENV: 'production', ALLOWED_ORIGINS: '' }
+    ),
+    true
+  );
+  assert.equal(
+    isAllowedCorsOrigin(
+      'https://custom-frontend.example.com',
+      'buddyaiagent3103-production.up.railway.app',
+      { NODE_ENV: 'production', ALLOWED_ORIGINS: ' \uFEFF"https://CUSTOM-FRONTEND.example.com/" , * ' }
+    ),
+    true
+  );
+  assert.equal(
+    isAllowedCorsOrigin(
+      'http://localhost:5173',
+      'buddyaiagent3103-production.up.railway.app',
+      { NODE_ENV: 'production', ALLOWED_ORIGINS: '' }
+    ),
+    false
+  );
+  assert.equal(
+    isAllowedCorsOrigin(
+      'http://localhost:5173',
+      'buddyaiagent3103-production.up.railway.app',
+      { NODE_ENV: 'development', ALLOWED_ORIGINS: '' }
+    ),
+    true
+  );
+
+  // 4. Railway runtime fails closed without DATABASE_URL (no ephemeral SQLite), and GET /health still returns 200 { status: "ok" }
+  await runWithRuntimeEnv(
+    {
+      RAILWAY_ENVIRONMENT: 'production',
+      NODE_ENV: 'production',
+      DATABASE_URL: '',
+      POSTGRES_URL: '',
+      NEON_DATABASE_URL: '',
+      ALLOWED_ORIGINS: '',
+    },
+    async () => {
+      assert.equal(isRailwayRuntime(), true);
+      assert.equal(isProductionRuntime(), true);
+      assert.throws(() => getDb(), (err: unknown) => err instanceof DatabaseConfigError);
+
+      const router = createApiRouter();
+      const healthRes = await router.handle(
+        new Request('https://buddyaiagent3103-production.up.railway.app/health', {
+          headers: { Origin: 'https://buddy-ai-agent-3103.vercel.app' },
+        })
+      );
+      assert.equal(healthRes.status, 200);
+      assert.deepEqual(await healthRes.json(), { status: 'ok' });
+      assert.equal(
+        healthRes.headers.get('access-control-allow-origin'),
+        'https://buddy-ai-agent-3103.vercel.app'
+      );
+      assert.equal(healthRes.headers.get('access-control-allow-credentials'), 'true');
+
+      // OPTIONS preflight for allowed Vercel origin -> 204
+      const preflightOk = await router.handle(
+        new Request('https://buddyaiagent3103-production.up.railway.app/api/auth/login', {
+          method: 'OPTIONS',
+          headers: {
+            Origin: 'https://buddy-ai-agent-3103.vercel.app',
+            'Access-Control-Request-Method': 'POST',
+            'Access-Control-Request-Headers': 'Content-Type, Authorization',
+          },
+        })
+      );
+      assert.equal(preflightOk.status, 204);
+      assert.equal(
+        preflightOk.headers.get('access-control-allow-origin'),
+        'https://buddy-ai-agent-3103.vercel.app'
+      );
+
+      // Blocked origin logs warning and returns 403 on OPTIONS without wildcard *
+      const origWarn = console.warn;
+      const warnings: string[] = [];
+      console.warn = (...args: unknown[]) => {
+        warnings.push(args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '));
+      };
+      try {
+        const preflightBlocked = await router.handle(
+          new Request('https://buddyaiagent3103-production.up.railway.app/api/auth/login', {
+            method: 'OPTIONS',
+            headers: { Origin: 'https://evil-site.example.org' },
+          })
+        );
+        assert.equal(preflightBlocked.status, 403);
+        assert.equal(preflightBlocked.headers.get('access-control-allow-origin'), null);
+        assert.ok(warnings.some((w) => w.includes('[Buddy CORS] Blocked origin') && w.includes('evil-site.example.org')));
+      } finally {
+        console.warn = origWarn;
+      }
+
+      // /api/health reports railway-node runtime and 503 degraded when DB is missing
+      const apiHealth = await router.handle(
+        new Request('https://buddyaiagent3103-production.up.railway.app/api/health')
+      );
+      assert.equal(apiHealth.status, 503);
+      const apiHealthBody = (await apiHealth.json()) as { runtime: string; status: string };
+      assert.equal(apiHealthBody.runtime, 'railway-node');
+      assert.equal(apiHealthBody.status, 'degraded');
+    }
+  );
+
+  // 5. Supabase pooler SSL defaults to rejectUnauthorized: false (unless verify-full / PG_SSL_REJECT_UNAUTHORIZED=true), Neon stays true
+  const supaPoolUrl =
+    'postgresql://postgres.ref:supersecret@aws-0-ap-south-1.pooler.supabase.com:6543/postgres?pgbouncer=true&sslmode=require';
+  assert.deepEqual(buildPgPoolConfig(supaPoolUrl).ssl, { rejectUnauthorized: false });
+  const supaSummary = describePostgresConnection(supaPoolUrl);
+  assert.equal(supaSummary.provider, 'supabase');
+  assert.equal(supaSummary.pooled, true);
+  assert.equal(supaSummary.poolingHint, null);
+  assert.ok(!JSON.stringify(supaSummary).includes('supersecret'));
+
+  const supaVerifyFull =
+    'postgresql://postgres.ref:supersecret@aws-0-ap-south-1.pooler.supabase.com:6543/postgres?sslmode=verify-full';
+  assert.deepEqual(buildPgPoolConfig(supaVerifyFull).ssl, { rejectUnauthorized: true });
+
+  const neonDirectSummary = describePostgresConnection(
+    'postgresql://u:p@ep-cool-123.us-east-2.aws.neon.tech/neondb?sslmode=require'
+  );
+  assert.equal(neonDirectSummary.provider, 'neon');
+  assert.equal(neonDirectSummary.pooled, false);
+  assert.ok(neonDirectSummary.poolingHint?.includes('-pooler'));
+
+  // 6. Node HTTP listener returns 413 JSON for bodies over 2 MB
+  const sizeServer = http.createServer(createNodeRequestListener(createApiRouter()));
+  await new Promise<void>((resolve) => sizeServer.listen(0, '127.0.0.1', () => resolve()));
+  try {
+    const addr = sizeServer.address() as { port: number };
+    const oversized = 'a'.repeat(2 * 1024 * 1024 + 64);
+    const bigRes = await fetch(`http://127.0.0.1:${addr.port}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'BuddyElderAI' },
+      body: oversized,
+    });
+    assert.equal(bigRes.status, 413);
+    const bigJson = (await bigRes.json()) as { code: string; success: boolean };
+    assert.equal(bigJson.success, false);
+    assert.equal(bigJson.code, 'PAYLOAD_TOO_LARGE');
+  } finally {
+    sizeServer.closeAllConnections?.();
+    await new Promise<void>((resolve) => sizeServer.close(() => resolve()));
+  }
+});
+
+
+

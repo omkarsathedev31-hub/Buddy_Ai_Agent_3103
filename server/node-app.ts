@@ -4,16 +4,36 @@ import http from 'node:http';
 import { createApiRouter, getMessagingConfigStatus } from './app.ts';
 import { getAiStatus } from './ai.ts';
 import { getDatabaseStatus, getDb } from './db.ts';
+import { isProductionRuntime } from './env.ts';
 import type { WebRouter } from './router.ts';
+
+const MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024; // 2 MB
+
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super('Request body exceeds the 2 MB size limit.');
+    this.name = 'PayloadTooLargeError';
+  }
+}
 
 async function readIncomingBody(req: http.IncomingMessage): Promise<Uint8Array | undefined> {
   const method = (req.method ?? 'GET').toUpperCase();
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
     return undefined;
   }
+  const declaredLen = Number(req.headers['content-length']);
+  if (Number.isFinite(declaredLen) && declaredLen > MAX_REQUEST_BODY_BYTES) {
+    throw new PayloadTooLargeError();
+  }
   const chunks: Buffer[] = [];
+  let totalBytes = 0;
   for await (const chunk of req) {
-    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+    totalBytes += buf.length;
+    if (totalBytes > MAX_REQUEST_BODY_BYTES) {
+      throw new PayloadTooLargeError();
+    }
+    chunks.push(buf);
   }
   return chunks.length > 0 ? Buffer.concat(chunks) : undefined;
 }
@@ -23,8 +43,12 @@ function buildWebHeaders(nodeHeaders: http.IncomingHttpHeaders): Headers {
   for (const [key, value] of Object.entries(nodeHeaders)) {
     if (value === undefined) continue;
     if (Array.isArray(value)) {
-      for (const item of value) {
-        headers.append(key, item);
+      if (key.toLowerCase() === 'cookie') {
+        headers.set(key, value.join('; '));
+      } else {
+        for (const item of value) {
+          headers.append(key, item);
+        }
       }
     } else {
       headers.set(key, value);
@@ -92,6 +116,28 @@ export function createNodeRequestListener(router: WebRouter = createApiRouter())
         const webRes = await router.handle(webReq, remoteAddress);
         await writeWebResponseToNode(webRes, res);
       } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          if (!res.headersSent) {
+            res.statusCode = 413;
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            res.end(
+              JSON.stringify({
+                success: false,
+                code: 'PAYLOAD_TOO_LARGE',
+                error: err.message,
+              })
+            );
+          }
+          return;
+        }
+        const errName = err instanceof Error ? err.name : 'Error';
+        const errMessage = err instanceof Error ? err.message : 'Unexpected server error.';
+        console.error('[Buddy Elder AI Node Handler Error]', {
+          method: req.method || 'GET',
+          path: (req.url || '/').split('?')[0],
+          name: errName,
+          message: errMessage,
+        });
         if (!res.headersSent) {
           res.statusCode = 500;
           res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -99,7 +145,7 @@ export function createNodeRequestListener(router: WebRouter = createApiRouter())
             JSON.stringify({
               success: false,
               code: 'SERVER_ERROR',
-              error: err instanceof Error ? err.message : 'Unexpected server error.',
+              error: isProductionRuntime() ? 'Unexpected server error.' : errMessage,
             })
           );
         }

@@ -109,8 +109,9 @@ export function SeniorDashboard() {
   }, []);
 
   useEffect(() => {
+    if (!settings?.onboarding_completed) return;
     void loadSummary();
-  }, [route]);
+  }, [route, settings?.onboarding_completed]);
 
   async function loadSummary() {
     try {

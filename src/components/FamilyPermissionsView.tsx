@@ -185,7 +185,7 @@ export function FamilyPermissionsView({ initialSection = 'permissions' }: { init
   }
 
   function copyCode(code: string) {
-    void navigator.clipboard?.writeText(code);
+    void navigator.clipboard?.writeText(code).catch(() => {});
     setCopiedCode(code);
     setTimeout(() => setCopiedCode(null), 2000);
   }

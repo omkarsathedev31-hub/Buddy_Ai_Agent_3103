@@ -5,6 +5,7 @@ import { useApp } from '../contexts/AppContext.tsx';
 import { ApiError, apiRequest } from '../lib/api.ts';
 import { LANGUAGE_LABELS, t } from '../lib/i18n.ts';
 import { isSpeechSynthesisSupported, speakText, stopSpeaking } from '../lib/speech.ts';
+import heroWelcomeImg from '../assets/images/senior_welcome_hero_1795245243674.jpg';
 import { BrandMark } from './BrandMark.tsx';
 
 type AuthMode = 'splash' | 'login' | 'register' | 'forgot' | 'admin';
@@ -377,7 +378,7 @@ export function AuthOnboarding() {
               <div className="h-full min-h-[300px] rounded-3xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-[#EFECE6] dark:bg-slate-900 hc-surface">
                 {!imgFailed ? (
                   <img
-                    src="/src/assets/images/senior_welcome_hero_1795245243674.jpg"
+                    src={heroWelcomeImg}
                     alt="An older adult smiling comfortably while reading a tablet beside a cup of tea"
                     referrerPolicy="no-referrer"
                     onError={() => setImgFailed(true)}
@@ -422,15 +423,24 @@ export function AuthOnboarding() {
             </div>
 
             {effectiveNotice && !error && (
-              <div role="status" className="mb-4 p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-amber-950 dark:text-amber-200 text-base flex items-center justify-between gap-3">
+              <div role="status" className="mb-4 p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-amber-950 dark:text-amber-200 text-base flex flex-wrap items-center justify-between gap-3">
                 <span>{effectiveNotice}</span>
-                <button
-                  type="button"
-                  onClick={clearSessionNotice}
-                  className="text-xs font-semibold underline shrink-0 cursor-pointer"
-                >
-                  Dismiss
-                </button>
+                <div className="flex items-center gap-3 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void refreshSession()}
+                    className="text-xs font-semibold underline cursor-pointer"
+                  >
+                    Retry
+                  </button>
+                  <button
+                    type="button"
+                    onClick={clearSessionNotice}
+                    className="text-xs font-semibold underline cursor-pointer"
+                  >
+                    Dismiss
+                  </button>
+                </div>
               </div>
             )}
             {error && (
@@ -767,6 +777,7 @@ export function SeniorVoiceSetupModal({ onComplete }: { onComplete: () => void }
   const [voiceSpeed, setVoiceSpeed] = useState<VoiceSpeed>(settings?.voice_speed ?? 'normal');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [isAuthError, setIsAuthError] = useState(false);
 
   const lang = user?.language ?? 'en';
   const ttsSupported = isSpeechSynthesisSupported();
@@ -787,6 +798,7 @@ export function SeniorVoiceSetupModal({ onComplete }: { onComplete: () => void }
     stopSpeaking();
     setSaving(true);
     setError(null);
+    setIsAuthError(false);
     try {
       await updateSettings({
         voice_enabled: voiceEnabled,
@@ -795,7 +807,9 @@ export function SeniorVoiceSetupModal({ onComplete }: { onComplete: () => void }
       });
       onComplete();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Unable to save voice preferences. Please try again.');
+      const apiErr = err instanceof ApiError ? err : null;
+      setIsAuthError(apiErr?.status === 401);
+      setError(apiErr ? apiErr.message : 'Unable to save voice preferences. Please try again.');
     } finally {
       setSaving(false);
     }
@@ -813,13 +827,27 @@ export function SeniorVoiceSetupModal({ onComplete }: { onComplete: () => void }
       {error && (
         <div role="alert" className="p-4 rounded-2xl bg-red-50 dark:bg-red-950/50 border border-red-300 dark:border-red-800 text-red-900 dark:text-red-200 space-y-2">
           <p>{error}</p>
-          <button
-            type="button"
-            onClick={() => void logout()}
-            className="text-sm font-semibold underline cursor-pointer"
-          >
-            Return to Sign In
-          </button>
+          <div className="flex items-center gap-4">
+            {!isAuthError && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void saveAndContinue()}
+                className="text-sm font-semibold underline cursor-pointer disabled:opacity-50"
+              >
+                Try Again
+              </button>
+            )}
+            {isAuthError && (
+              <button
+                type="button"
+                onClick={() => void logout()}
+                className="text-sm font-semibold underline cursor-pointer"
+              >
+                Return to Sign In
+              </button>
+            )}
+          </div>
         </div>
       )}
 

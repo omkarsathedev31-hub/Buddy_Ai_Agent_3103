@@ -1,3 +1,12 @@
+import {
+  AUTH_HEADER_NAME,
+  CSRF_HEADER_NAME,
+  CSRF_HEADER_VALUE,
+  SESSION_COOKIE_NAME,
+} from '../../shared/types.ts';
+
+export { SESSION_COOKIE_NAME };
+
 export interface SavedErrorUserMessage {
   id: string;
   conversation_id?: string;
@@ -10,6 +19,7 @@ export interface SavedErrorUserMessage {
 export class ApiError extends Error {
   status: number;
   code?: string;
+  reason?: string;
   retryAfterSeconds?: number;
   rateLimitSource?: string;
   quotaExhausted?: boolean;
@@ -24,6 +34,7 @@ export class ApiError extends Error {
     status: number,
     code?: string,
     meta?: {
+      reason?: string;
       retryAfterSeconds?: number;
       rateLimitSource?: string;
       quotaExhausted?: boolean;
@@ -37,6 +48,7 @@ export class ApiError extends Error {
     super(message);
     this.status = status;
     this.code = code;
+    this.reason = meta?.reason;
     this.retryAfterSeconds = meta?.retryAfterSeconds;
     this.rateLimitSource = meta?.rateLimitSource;
     this.quotaExhausted = meta?.quotaExhausted;
@@ -51,6 +63,84 @@ export class ApiError extends Error {
 let memoryAuthToken: string | null = null;
 let authGeneration = 0;
 let onUnauthorizedHandler: ((message: string) => void) | null = null;
+let onSessionRecoveredHandler: ((payload: { token: string; user?: unknown; settings?: unknown }) => void) | null = null;
+
+type SessionRecoveryOutcome =
+  | { status: 'recovered'; token: string; user?: unknown; settings?: unknown }
+  | { status: 'invalid' }
+  | { status: 'transient'; statusCode: number; code: string; message: string };
+
+let inFlightRecovery: Promise<SessionRecoveryOutcome> | null = null;
+
+const SESSION_AUTH_ERROR_CODES = new Set([
+  'AUTH_REQUIRED',
+  'SESSION_EXPIRED',
+  'SESSION_NOT_FOUND',
+  'AUTH_ERROR',
+]);
+
+async function attemptSessionRecovery(baseUrl: string): Promise<SessionRecoveryOutcome> {
+  if (inFlightRecovery) return inFlightRecovery;
+  inFlightRecovery = (async (): Promise<SessionRecoveryOutcome> => {
+    const recoveryUrl = buildApiUrl(baseUrl, '/api/auth/session');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    try {
+      const checkRes = await fetch(recoveryUrl, {
+        method: 'GET',
+        credentials: 'include',
+        headers: { [CSRF_HEADER_NAME]: CSRF_HEADER_VALUE },
+        signal: controller.signal,
+      });
+      if (checkRes.status === 401) {
+        return { status: 'invalid' };
+      }
+      if (checkRes.status >= 500) {
+        let serverMsg = 'Unable to verify your session right now due to a temporary server error. Please try again.';
+        let serverCode = defaultCodeForStatus(checkRes.status) ?? 'SERVER_ERROR';
+        try {
+          const parsed = (await checkRes.json()) as Record<string, unknown>;
+          const extracted = extractApiError(parsed, checkRes.status);
+          serverMsg = extracted.message;
+          if (extracted.code) serverCode = extracted.code;
+        } catch {
+          // Keep safe default message
+        }
+        return { status: 'transient', statusCode: checkRes.status, code: serverCode, message: serverMsg };
+      }
+      if (!checkRes.ok) {
+        return { status: 'invalid' };
+      }
+      const raw = await checkRes.text();
+      const parsed = JSON.parse(raw) as {
+        authenticated?: unknown;
+        token?: unknown;
+        user?: unknown;
+        settings?: unknown;
+      };
+      if (parsed.authenticated === true && typeof parsed.token === 'string' && parsed.token.trim()) {
+        return {
+          status: 'recovered',
+          token: parsed.token.trim(),
+          user: parsed.user,
+          settings: parsed.settings,
+        };
+      }
+      return { status: 'invalid' };
+    } catch {
+      return {
+        status: 'transient',
+        statusCode: 0,
+        code: 'NETWORK_ERROR',
+        message: 'Temporary connection issue while checking your session. You are still signed in — please try again.',
+      };
+    } finally {
+      clearTimeout(timer);
+      inFlightRecovery = null;
+    }
+  })();
+  return inFlightRecovery;
+}
 
 export function setAuthToken(token: string | null): void {
   const normalized = typeof token === 'string' && token.trim() ? token.trim() : null;
@@ -72,6 +162,12 @@ export function bumpAuthGeneration(): void {
 
 export function setOnUnauthorizedHandler(handler: ((message: string) => void) | null): void {
   onUnauthorizedHandler = handler;
+}
+
+export function setOnSessionRecoveredHandler(
+  handler: ((payload: { token: string; user?: unknown; settings?: unknown }) => void) | null
+): void {
+  onSessionRecoveredHandler = handler;
 }
 
 export interface BackendHealthResponse {
@@ -269,6 +365,7 @@ function extractApiError(
 ): {
   message: string;
   code?: string;
+  reason?: string;
   retryAfterSeconds?: number;
   rateLimitSource?: string;
   quotaExhausted?: boolean;
@@ -280,6 +377,12 @@ function extractApiError(
 } {
   const nestedError = data.error;
   const obj = nestedError && typeof nestedError === 'object' ? (nestedError as Record<string, unknown>) : undefined;
+  const reason =
+    typeof obj?.reason === 'string'
+      ? obj.reason
+      : typeof data.reason === 'string'
+      ? data.reason
+      : undefined;
 
   const rawRetry =
     typeof obj?.retryAfterSeconds === 'number'
@@ -321,6 +424,7 @@ function extractApiError(
   const attemptedModels = rawAttempted?.filter((m): m is string => typeof m === 'string');
 
   const extraMeta = {
+    reason,
     retryAfterSeconds,
     rateLimitSource,
     quotaExhausted,
@@ -355,36 +459,107 @@ function extractApiError(
       ...extraMeta,
     };
   }
+  const friendlyDefaultMessage =
+    fallbackStatus === 401
+      ? 'Your session has expired. Please sign in again.'
+      : fallbackStatus === 403
+      ? 'You do not have permission to perform this action.'
+      : fallbackStatus === 404
+      ? 'The requested API route was not found on the backend server.'
+      : fallbackStatus === 429
+      ? 'Too many requests right now. Please wait a moment and try again.'
+      : fallbackStatus === 502 || fallbackStatus === 503 || fallbackStatus === 504
+      ? 'The server is temporarily unavailable. Please tap Retry in a moment.'
+      : fallbackStatus >= 500
+      ? 'Something went wrong on the server. Please try again in a moment.'
+      : `Request failed with status ${fallbackStatus}. Please try again.`;
   return {
-    message:
-      fallbackStatus === 404
-        ? 'The requested API route was not found on the backend server.'
-        : `Request failed with status ${fallbackStatus}. Please try again.`,
+    message: friendlyDefaultMessage,
     code: typeof data.code === 'string' ? data.code : defaultCodeForStatus(fallbackStatus),
     ...extraMeta,
   };
 }
 
-export async function apiRequest<T>(
-  path: string,
-  options: {
-    method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
-    body?: unknown;
-    timeoutMs?: number;
-  } = {}
-): Promise<T> {
-  const { baseUrl, configError } = getApiBaseConfig();
-  if (configError) {
-    throw new ApiError(configError, 0, 'INVALID_API_URL');
-  }
+const NON_RETRYABLE_ERROR_CODES = new Set([
+  'NETWORK_OFFLINE',
+  'REQUEST_ABORTED',
+  'INVALID_API_URL',
+  'INVALID_RESPONSE',
+  'METHOD_NOT_ALLOWED',
+  'JWT_SECRET_MISSING',
+  'DATABASE_SCHEMA_MISSING',
+  'DATABASE_NOT_PERSISTENT',
+  'AI_NOT_CONFIGURED',
+  'AUTH_REQUIRED',
+  'SESSION_EXPIRED',
+  'SESSION_NOT_FOUND',
+  'AUTH_ERROR',
+  'RATE_LIMITED',
+  'CONVERSATION_NOT_FOUND',
+  'SESSION_RECOVERY_TRANSIENT',
+]);
 
+function isRetryableTransientError(err: unknown): boolean {
+  if (!(err instanceof ApiError)) return false;
+  if (err.code && NON_RETRYABLE_ERROR_CODES.has(err.code)) return false;
+  if (err.status === 0) {
+    return err.code === 'BACKEND_UNAVAILABLE' || err.code === 'CORS_OR_BACKEND_ERROR';
+  }
+  return err.status === 502 || err.status === 503 || err.status === 504;
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new ApiError('Request was cancelled.', 0, 'REQUEST_ABORTED'));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new ApiError('Request was cancelled.', 0, 'REQUEST_ABORTED'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export interface ApiRequestOptions {
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  body?: unknown;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  skipAuthRecovery?: boolean;
+  /** Number of exponential-backoff retries on transient failures (default: 3 for GET, 0 for mutations). */
+  retries?: number;
+  /** Base delay in ms for exponential backoff (default: 150ms -> 150, 300, 600ms). */
+  retryBaseDelayMs?: number;
+}
+
+class RecoveryTransientError extends Error {
+  readonly apiError: ApiError;
+  constructor(apiError: ApiError) {
+    super(apiError.message);
+    this.apiError = apiError;
+  }
+}
+
+async function apiRequestOnce<T>(
+  path: string,
+  baseUrl: string,
+  options: ApiRequestOptions
+): Promise<T> {
   const method = options.method ?? 'GET';
   const reqAuthGeneration = authGeneration;
+  const sentToken = memoryAuthToken;
   const headers: Record<string, string> = {
-    'X-Requested-With': 'BuddyElderAI',
+    [CSRF_HEADER_NAME]: CSRF_HEADER_VALUE,
   };
-  if (memoryAuthToken) {
-    headers['Authorization'] = `Bearer ${memoryAuthToken}`;
+  if (sentToken) {
+    headers[AUTH_HEADER_NAME] = `Bearer ${sentToken}`;
   }
   if (options.body !== undefined) {
     headers['Content-Type'] = 'application/json';
@@ -394,7 +569,19 @@ export async function apiRequest<T>(
   const normalizedPath = targetUrl.startsWith('http') ? new URL(targetUrl).pathname : targetUrl;
   const timeoutMs = options.timeoutMs ?? 35_000;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const externalSignal = options.signal;
+  let timedOut = false;
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      throw new ApiError('Request was cancelled.', 0, 'REQUEST_ABORTED');
+    }
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
 
   let res: Response;
   try {
@@ -407,6 +594,12 @@ export async function apiRequest<T>(
     });
   } catch (err) {
     clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+    if (externalSignal?.aborted && !timedOut) {
+      throw new ApiError('Request was cancelled.', 0, 'REQUEST_ABORTED');
+    }
     if (err instanceof DOMException && err.name === 'AbortError') {
       throw new ApiError(
         'The Buddy Elder AI server took too long to respond. Please tap Retry in a moment.',
@@ -444,6 +637,9 @@ export async function apiRequest<T>(
     );
   } finally {
     clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
   }
 
   const contentType = res.headers.get('content-type') || '';
@@ -509,8 +705,45 @@ export async function apiRequest<T>(
   if (!res.ok || data.success === false) {
     const headerRetry = parseRetryAfterHeader(res.headers.get('retry-after'));
     const errInfo = extractApiError(data, res.status || 500, headerRetry);
+    if (res.status === 401 && typeof console !== 'undefined' && typeof console.warn === 'function') {
+      console.warn('[Buddy Auth] UNAUTHORIZED_RESPONSE', {
+        endpoint: normalizedPath,
+        code: errInfo.code ?? 'AUTH_ERROR',
+        reason: errInfo.reason ?? null,
+        hadBearerToken: Boolean(headers['Authorization']),
+      });
+    }
+    const isSessionAuthError = !errInfo.code || SESSION_AUTH_ERROR_CODES.has(errInfo.code);
     if (
       res.status === 401 &&
+      isSessionAuthError &&
+      !normalizedPath.startsWith('/api/auth/') &&
+      reqAuthGeneration === authGeneration &&
+      !options.skipAuthRecovery
+    ) {
+      const recovery = await attemptSessionRecovery(baseUrl);
+      if (authGeneration !== reqAuthGeneration) {
+        // Another login/logout completed while recovery was in flight; never clear the newer session.
+      } else if (recovery.status === 'recovered') {
+        if (recovery.token !== sentToken) {
+          setAuthToken(recovery.token);
+        }
+        onSessionRecoveredHandler?.({
+          token: recovery.token,
+          user: recovery.user,
+          settings: recovery.settings,
+        });
+        return apiRequestOnce<T>(path, baseUrl, { ...options, skipAuthRecovery: true, retries: 0 });
+      } else if (recovery.status === 'transient') {
+        throw new RecoveryTransientError(
+          new ApiError(recovery.message, recovery.statusCode, recovery.code)
+        );
+      } else if (onUnauthorizedHandler) {
+        onUnauthorizedHandler(errInfo.message);
+      }
+    } else if (
+      res.status === 401 &&
+      isSessionAuthError &&
       onUnauthorizedHandler &&
       !normalizedPath.startsWith('/api/auth/') &&
       reqAuthGeneration === authGeneration
@@ -518,6 +751,7 @@ export async function apiRequest<T>(
       onUnauthorizedHandler(errInfo.message);
     }
     throw new ApiError(errInfo.message, res.status || 500, errInfo.code, {
+      reason: errInfo.reason,
       retryAfterSeconds: errInfo.retryAfterSeconds,
       rateLimitSource: errInfo.rateLimitSource,
       quotaExhausted: errInfo.quotaExhausted,
@@ -532,8 +766,40 @@ export async function apiRequest<T>(
   return data as T;
 }
 
+export async function apiRequest<T>(
+  path: string,
+  options: ApiRequestOptions = {}
+): Promise<T> {
+  const { baseUrl, configError } = getApiBaseConfig();
+  if (configError) {
+    throw new ApiError(configError, 0, 'INVALID_API_URL');
+  }
+
+  const method = options.method ?? 'GET';
+  const defaultRetries = method === 'GET' ? 3 : 0;
+  const maxRetries = Math.max(0, Math.min(3, options.retries ?? defaultRetries));
+  const baseDelayMs = Math.max(0, options.retryBaseDelayMs ?? 150);
+
+  let attempt = 0;
+  while (true) {
+    try {
+      return await apiRequestOnce<T>(path, baseUrl, options);
+    } catch (err) {
+      if (err instanceof RecoveryTransientError) {
+        throw err.apiError;
+      }
+      if (attempt >= maxRetries || !isRetryableTransientError(err)) {
+        throw err;
+      }
+      const delayMs = baseDelayMs * 2 ** attempt;
+      attempt += 1;
+      await sleepWithAbort(delayMs, options.signal);
+    }
+  }
+}
+
 export async function checkBackendHealth(timeoutMs = 10_000): Promise<BackendHealthResponse> {
-  const health = await apiRequest<BackendHealthResponse>('/api/health', { timeoutMs });
+  const health = await apiRequest<BackendHealthResponse>('/api/health', { timeoutMs, retries: 0 });
   if (!health || health.ok !== true || health.status !== 'ok') {
     throw new ApiError(
       'Backend server reported a degraded health state.',

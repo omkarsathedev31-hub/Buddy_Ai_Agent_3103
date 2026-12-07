@@ -5,14 +5,17 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getAiStatus, warmUpGeminiModelDiscovery } from './server/ai.ts';
-import { createApiRouter, getMessagingConfigStatus } from './server/app.ts';
+import { createApiRouter, getConfiguredCorsOrigins, getMessagingConfigStatus } from './server/app.ts';
 import { closeActiveDatabases, getDatabaseStatus, getDb } from './server/db.ts';
 import {
   getGeminiKeyInfo,
   isJwtSecretConfiguredInEnv,
+  isProductionRuntime,
+  isRailwayRuntime,
   validateGeminiStartupConfig,
 } from './server/env.ts';
 import { createApp, createNodeRequestListener } from './server/node-app.ts';
+import { describePostgresConnection, getDatabaseUrl, testPostgresConnection } from './server/pg-db.ts';
 import { ensurePostgresSchema } from './server/pg-schema.ts';
 import { getDbPath } from './server/sqlite-db.ts';
 
@@ -37,9 +40,9 @@ const MIME_TYPES: Record<string, string> = {
   '.xml': 'application/xml; charset=utf-8',
 };
 
-function isApiPath(reqUrl: string | undefined): boolean {
+function isApiOrHealthPath(reqUrl: string | undefined): boolean {
   const pathname = (reqUrl || '/').split('?')[0];
-  return pathname === '/api' || pathname.startsWith('/api/');
+  return pathname === '/health' || pathname === '/api' || pathname.startsWith('/api/');
 }
 
 function serveStaticDist(distDir: string, req: http.IncomingMessage, res: http.ServerResponse): void {
@@ -73,6 +76,20 @@ function serveStaticDist(distDir: string, req: http.IncomingMessage, res: http.S
     return;
   }
 
+  if (decodedPath === '/' || decodedPath === '') {
+    res.statusCode = 200;
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.end(
+      JSON.stringify({
+        status: 'ok',
+        service: 'buddy-elder-ai-api',
+        health: '/health',
+        apiHealth: '/api/health',
+      })
+    );
+    return;
+  }
+
   res.statusCode = 404;
   res.setHeader('Content-Type', 'text/plain; charset=utf-8');
   res.end('Build output not found. Run npm run build first.');
@@ -80,21 +97,8 @@ function serveStaticDist(distDir: string, req: http.IncomingMessage, res: http.S
 
 async function startServer() {
   const PORT = Number(process.env.PORT) || 3000;
-  const isProd = process.env.NODE_ENV === 'production';
-
-  let dbReady = true;
-  try {
-    const activeDb = getDb();
-    if (activeDb.engine === 'postgres') {
-      await ensurePostgresSchema(activeDb);
-    }
-  } catch (err) {
-    dbReady = false;
-    console.error(
-      '[Buddy Elder AI Startup DB Init Error]',
-      err instanceof Error ? err.message : String(err)
-    );
-  }
+  const isProd = isProductionRuntime();
+  const isRailway = isRailwayRuntime();
 
   const apiRouter = createApiRouter();
   const apiListener = createNodeRequestListener(apiRouter);
@@ -107,7 +111,7 @@ async function startServer() {
   const distDir = path.resolve(__dirname, 'dist');
 
   const httpServer = http.createServer((req, res) => {
-    if (isApiPath(req.url)) {
+    if (isApiOrHealthPath(req.url)) {
       apiListener(req, res);
       return;
     }
@@ -120,10 +124,23 @@ async function startServer() {
     serveStaticDist(distDir, req, res);
   });
 
-  httpServer.listen(PORT, '0.0.0.0', async () => {
+  // Bind 0.0.0.0:PORT immediately so Railway/container healthchecks (GET /health)
+  // respond with 200 { status: "ok" } without waiting on remote DB cold starts.
+  httpServer.listen(PORT, '0.0.0.0', () => {
     const dbStatus = getDatabaseStatus();
     const aiStatus = getAiStatus();
-    const messagingStatus = await getMessagingConfigStatus().catch(() => ({ configured: false }));
+    const corsConfig = getConfiguredCorsOrigins();
+    const keyInfo = getGeminiKeyInfo();
+    const aiStartup = validateGeminiStartupConfig();
+    const jwtSecretConfigured = isJwtSecretConfiguredInEnv();
+    const pgUrl = getDatabaseUrl();
+
+    const missingEnvVars: string[] = [];
+    if (isProd && !pgUrl) missingEnvVars.push('DATABASE_URL');
+    if (isProd && !jwtSecretConfigured) missingEnvVars.push('JWT_SECRET');
+    if (isProd && !corsConfig.hasAllowedOriginsEnv) missingEnvVars.push('ALLOWED_ORIGINS');
+    if (!keyInfo.configured) missingEnvVars.push('GEMINI_API_KEY');
+
     let resolvedDbLocation = dbStatus.engine === 'postgres' ? 'DATABASE_URL (PostgreSQL)' : 'unconfigured';
     if (dbStatus.engine === 'sqlite') {
       try {
@@ -137,22 +154,40 @@ async function startServer() {
     }
 
     console.log(
-      `Buddy Elder AI server running on http://0.0.0.0:${PORT} (${isProd ? 'production' : 'development'})`,
+      `Buddy Elder AI server running on http://0.0.0.0:${PORT} (${isRailway ? 'railway-production' : isProd ? 'production' : 'development'})`,
       {
         dbEngine: dbStatus.engine,
         dbMode: dbStatus.mode,
-        dbReady,
-        aiConfigured: aiStatus.configured,
-        messagingConfigured: messagingStatus.configured,
         dbDurable: dbStatus.durable,
         dbLocation: resolvedDbLocation,
-        aiKeySource: getGeminiKeyInfo().source,
+        aiConfigured: aiStatus.configured,
+        aiKeySource: keyInfo.source,
+        corsAllowedOriginsCount: corsConfig.origins.length,
+        healthEndpoints: ['/health', '/api/health', '/api/health/db'],
       }
     );
 
-    const keyInfo = getGeminiKeyInfo();
-    const aiStartup = validateGeminiStartupConfig();
-    const jwtSecretConfigured = isJwtSecretConfiguredInEnv();
+    if (missingEnvVars.length > 0) {
+      console.warn(
+        `[Buddy Startup Env Check] Missing environment variable(s): ${missingEnvVars.join(', ')}.`
+      );
+    } else {
+      console.log('[Buddy Startup Env Check] All required environment variables are set.');
+    }
+
+    console.log(
+      `[Buddy CORS Startup] Allowed origins (${corsConfig.origins.length}): ${corsConfig.origins.join(', ')}` +
+        (corsConfig.wildcardPatterns.length > 0
+          ? ` | scoped patterns: ${corsConfig.wildcardPatterns.join(', ')}`
+          : '')
+    );
+    if (isProd && !corsConfig.hasAllowedOriginsEnv) {
+      console.warn(
+        '[Buddy CORS Startup] ALLOWED_ORIGINS is not explicitly set; using built-in production origin(s). ' +
+          'Set ALLOWED_ORIGINS=https://buddy-ai-agent-3103.vercel.app (comma-separated for multiple) in Railway Variables.'
+      );
+    }
+
     console.log('AI Provider: Gemini');
     console.log(`AI Configuration: ${keyInfo.configured ? `Configured (${keyInfo.varName})` : 'NOT CONFIGURED'}`);
     if (!aiStartup.configured || !aiStartup.valid) {
@@ -160,24 +195,77 @@ async function startServer() {
     } else {
       console.log(`[Buddy AI Startup Validation] ${aiStartup.message}`);
     }
+
     if (jwtSecretConfigured) {
       console.log('[Buddy Auth Startup] JWT signing secret loaded from environment (HS256).');
     } else if (isProd) {
-      console.warn(
-        '[Buddy Auth Startup] WARNING: JWT_SECRET environment variable is missing or shorter than 16 chars; ' +
-          'using a per-process ephemeral secret, which will invalidate active JWTs across server restarts.'
+      console.error(
+        '[Buddy Auth Startup] ERROR: JWT_SECRET environment variable is missing or shorter than 16 chars. ' +
+          'Authentication routes will fail closed (HTTP 503 JWT_SECRET_MISSING) until JWT_SECRET is configured.'
       );
     } else {
       console.log('[Buddy Auth Startup] JWT signing using per-process ephemeral secret (development mode).');
     }
-    if (aiStartup.configured && aiStartup.valid) {
-      void warmUpGeminiModelDiscovery().then((models) => {
-        if (models.length > 0) {
+
+    // Non-blocking startup database verification & schema check (never crashes the server)
+    void (async () => {
+      if (pgUrl) {
+        const summary = describePostgresConnection(pgUrl);
+        if (summary.poolingHint) {
+          console.warn(`[Buddy DB Startup] ${summary.poolingHint}`);
+        }
+        const probe = await testPostgresConnection();
+        if (probe.connected) {
           console.log(
-            `[Buddy AI Startup Discovery] Verified ${models.length} chat model(s); top: ${models.slice(0, 4).join(', ')}`
+            `Database connected (${summary.provider}, host=${summary.host}:${summary.port}, pooled=${summary.pooled}, ssl=${summary.sslEnabled}, rejectUnauthorized=${summary.rejectUnauthorized}, ${probe.latencyMs}ms)`
+          );
+          try {
+            await ensurePostgresSchema(getDb());
+          } catch (schemaErr) {
+            console.error(
+              '[Buddy DB Startup] Schema verification failed:',
+              schemaErr instanceof Error ? schemaErr.message : String(schemaErr)
+            );
+          }
+        } else {
+          console.error(
+            `[Buddy DB Startup] Database connection failed (${summary.provider}, ${summary.host}:${summary.port}): ${probe.error || 'Unknown error'}`
           );
         }
-      });
+      } else if (isProd) {
+        console.error(
+          '[Buddy DB Startup] Database connection skipped: DATABASE_URL is not configured in production.'
+        );
+      } else {
+        try {
+          getDb();
+          console.log(`Database connected (sqlite, local=${resolvedDbLocation})`);
+        } catch (dbErr) {
+          console.error(
+            '[Buddy DB Startup] Local SQLite initialization failed:',
+            dbErr instanceof Error ? dbErr.message : String(dbErr)
+          );
+        }
+      }
+
+      const messagingStatus = await getMessagingConfigStatus().catch(() => ({ configured: false }));
+      if (messagingStatus.configured) {
+        console.log('[Buddy Messaging Startup] Phone messaging number configured.');
+      }
+    })();
+
+    if (aiStartup.configured && aiStartup.valid) {
+      void warmUpGeminiModelDiscovery()
+        .then((models) => {
+          if (models.length > 0) {
+            console.log(
+              `[Buddy AI Startup Discovery] Verified ${models.length} chat model(s); top: ${models.slice(0, 4).join(', ')}`
+            );
+          }
+        })
+        .catch(() => {
+          /* ignore background warmup failure */
+        });
     }
   });
 
@@ -199,6 +287,10 @@ async function startServer() {
 
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('unhandledRejection', (reason) => {
+    const safeMsg = reason instanceof Error ? `${reason.name}: ${reason.message}` : 'Unhandled promise rejection';
+    console.error('[Buddy Elder AI Unhandled Rejection]', safeMsg);
+  });
 
   httpServer.on('error', (err: NodeJS.ErrnoException) => {
     if (err.code === 'EADDRINUSE') {

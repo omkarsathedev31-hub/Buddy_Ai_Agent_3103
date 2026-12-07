@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { DatabaseConfigError, type DatabaseStatus, type DbClient } from './db-types.ts';
-import { isVercelRuntime } from './env.ts';
+import { isRailwayRuntime, isVercelRuntime } from './env.ts';
 import { closePgPool, getDatabaseUrl, getPgDb, getPostgresDatabaseStatus } from './pg-db.ts';
 
 export {
@@ -44,10 +44,13 @@ export function getDb(): DbClient {
     return getPgDb();
   }
 
-  // Never store persistent data on Vercel's ephemeral serverless filesystem.
-  if (isVercelRuntime()) {
+  // Never store persistent data on ephemeral container/serverless filesystems (Vercel or Railway).
+  if (isVercelRuntime() || isRailwayRuntime()) {
+    const target = isRailwayRuntime()
+      ? 'Railway Service -> Variables'
+      : 'Vercel Project Settings -> Environment Variables';
     throw new DatabaseConfigError(
-      'DATABASE_URL is not configured. Add your Neon PostgreSQL DATABASE_URL in Vercel Project Settings -> Environment Variables and redeploy.'
+      `DATABASE_URL is not configured. Add your Neon/Supabase PostgreSQL DATABASE_URL in ${target} and redeploy.`
     );
   }
 
@@ -83,7 +86,7 @@ export function getDatabaseStatus(): DatabaseStatus {
     return getPostgresDatabaseStatus();
   }
 
-  if (isVercelRuntime()) {
+  if (isVercelRuntime() || isRailwayRuntime()) {
     return getPostgresDatabaseStatus();
   }
 

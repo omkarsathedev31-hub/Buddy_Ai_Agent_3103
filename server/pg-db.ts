@@ -7,7 +7,7 @@ import {
   type DbRunResult,
   type DbStatementSpec,
 } from './db-types.ts';
-import { getRuntimeEnvVar, isPlaceholderValue, isVercelRuntime } from './env.ts';
+import { getRuntimeEnvVar, isPlaceholderValue, isRailwayRuntime, isVercelRuntime } from './env.ts';
 
 // Parse PostgreSQL int8/bigint (OID 20, e.g. COUNT(*)) as JS numbers when safe.
 pg.types.setTypeParser(20, (val: string) => {
@@ -171,25 +171,111 @@ export function getDatabaseUrl(): string | null {
   return null;
 }
 
+function isSupabaseOrRailwayProxyHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return (
+    lower.endsWith('.supabase.co') ||
+    lower.endsWith('.pooler.supabase.com') ||
+    lower.endsWith('.rlwy.net')
+  );
+}
+
+export interface PostgresConnectionSummary {
+  provider: 'neon' | 'supabase' | 'railway' | 'local' | 'postgres';
+  host: string;
+  port: string;
+  pooled: boolean;
+  sslEnabled: boolean;
+  rejectUnauthorized: boolean | null;
+  poolingHint: string | null;
+}
+
+export function describePostgresConnection(connectionString: string): PostgresConnectionSummary {
+  const cfg = buildPgPoolConfig(connectionString);
+  const sslObj = cfg.ssl && typeof cfg.ssl === 'object' ? cfg.ssl : null;
+  try {
+    const parsed = new URL(connectionString);
+    const host = parsed.hostname.toLowerCase();
+    const port = parsed.port || '5432';
+    const isLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1';
+    let provider: PostgresConnectionSummary['provider'] = 'postgres';
+    if (isLocal) provider = 'local';
+    else if (host.endsWith('.neon.tech')) provider = 'neon';
+    else if (host.endsWith('.supabase.co') || host.endsWith('.pooler.supabase.com')) provider = 'supabase';
+    else if (host.endsWith('.rlwy.net') || host.endsWith('.railway.internal')) provider = 'railway';
+
+    const pooled =
+      host.includes('-pooler.') ||
+      host.endsWith('.pooler.supabase.com') ||
+      port === '6543' ||
+      parsed.searchParams.get('pgbouncer') === 'true';
+
+    let poolingHint: string | null = null;
+    if (provider === 'neon' && !pooled) {
+      poolingHint = 'Using direct Neon host; prefer the "-pooler" connection string in production.';
+    } else if (provider === 'supabase' && !pooled) {
+      poolingHint = 'Using direct Supabase host; prefer the pooled connection string (port 6543 / pooler.supabase.com) in production.';
+    }
+
+    return {
+      provider,
+      host,
+      port,
+      pooled,
+      sslEnabled: Boolean(cfg.ssl),
+      rejectUnauthorized: sslObj ? Boolean(sslObj.rejectUnauthorized) : null,
+      poolingHint,
+    };
+  } catch {
+    return {
+      provider: 'postgres',
+      host: 'unknown',
+      port: '5432',
+      pooled: false,
+      sslEnabled: Boolean(cfg.ssl),
+      rejectUnauthorized: sslObj ? Boolean(sslObj.rejectUnauthorized) : null,
+      poolingHint: null,
+    };
+  }
+}
+
 export function buildPgPoolConfig(connectionString: string): pg.PoolConfig {
+  const explicitReject = (getRuntimeEnvVar('PG_SSL_REJECT_UNAUTHORIZED') ?? '').trim().toLowerCase();
+  const rawCaCert = (getRuntimeEnvVar('PG_SSL_CA_CERT') ?? '').trim();
+  const caCert = rawCaCert ? rawCaCert.replace(/\\n/g, '\n') : undefined;
+
   let ssl: pg.PoolConfig['ssl'];
   try {
     const parsed = new URL(connectionString);
     const hostname = parsed.hostname.toLowerCase();
     const sslMode = (parsed.searchParams.get('sslmode') || '').toLowerCase();
-    const isLocal = hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
+    const isLocal =
+      hostname === 'localhost' ||
+      hostname === '127.0.0.1' ||
+      hostname === '::1' ||
+      hostname.endsWith('.railway.internal');
 
     if (sslMode === 'disable') {
       ssl = false;
     } else if (!isLocal || (sslMode && sslMode !== 'allow' && sslMode !== 'prefer')) {
-      ssl = {
-        rejectUnauthorized: getRuntimeEnvVar('PG_SSL_REJECT_UNAUTHORIZED') !== 'false',
-      };
+      if (caCert) {
+        ssl = { rejectUnauthorized: true, ca: caCert };
+      } else if (explicitReject === 'false') {
+        ssl = { rejectUnauthorized: false };
+      } else if (explicitReject === 'true' || sslMode === 'verify-full' || sslMode === 'verify-ca') {
+        ssl = { rejectUnauthorized: true };
+      } else if (isSupabaseOrRailwayProxyHost(hostname)) {
+        // Supabase pooler (port 6543) & Railway public TCP proxy use intermediate certs
+        // that cause SELF_SIGNED_CERT_IN_CHAIN in node-postgres unless CA-pinned.
+        ssl = { rejectUnauthorized: false };
+      } else {
+        ssl = { rejectUnauthorized: true };
+      }
     }
   } catch {
-    ssl = {
-      rejectUnauthorized: getRuntimeEnvVar('PG_SSL_REJECT_UNAUTHORIZED') !== 'false',
-    };
+    ssl = caCert
+      ? { rejectUnauthorized: true, ca: caCert }
+      : { rejectUnauthorized: explicitReject !== 'false' };
   }
 
   const parsedMax = Number(getRuntimeEnvVar('PG_POOL_MAX'));
@@ -333,12 +419,14 @@ export function getPgDb(): PgDbClient {
 export function getPostgresDatabaseStatus(): DatabaseStatus {
   const url = getDatabaseUrl();
   if (!url) {
+    const locationHint = isRailwayRuntime()
+      ? 'Railway Service -> Variables'
+      : 'Vercel Project Settings -> Environment Variables';
     return {
       engine: 'postgres',
       durable: false,
       mode: 'misconfigured',
-      warning:
-        'DATABASE_URL is not configured. Add your Neon PostgreSQL connection string in Vercel Project Settings -> Environment Variables.',
+      warning: `DATABASE_URL is not configured. Add your Neon/Supabase PostgreSQL connection string in ${locationHint}.`,
     };
   }
   return {

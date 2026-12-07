@@ -1,4 +1,5 @@
 import type { PublicUser } from '../shared/types.ts';
+import { isProductionRuntime } from './env.ts';
 
 export class InvalidJsonBodyError extends Error {
   readonly isJsonSyntaxError = true;
@@ -298,8 +299,34 @@ export class WebRouter {
         return routeRes;
       }
 
-      // Default 404 JSON for unmatched routes
+      // Return 405 Method Not Allowed when path exists for a different HTTP method
       if (!res.headersSent) {
+        const pathSegs = splitSegments(pathname);
+        const allowedMethods = new Set<string>();
+        for (const route of this.routes) {
+          if (route.segments.length !== pathSegs.length) continue;
+          let pathMatches = true;
+          for (let i = 0; i < route.segments.length; i++) {
+            if (!route.paramNames[i] && route.segments[i] !== pathSegs[i]) {
+              pathMatches = false;
+              break;
+            }
+          }
+          if (pathMatches && route.method !== 'ALL') {
+            allowedMethods.add(route.method);
+            if (route.method === 'GET') allowedMethods.add('HEAD');
+          }
+        }
+        if (allowedMethods.size > 0) {
+          const allowList = Array.from(allowedMethods).sort().join(', ');
+          res.setHeader('Allow', allowList);
+          res.status(405).json({
+            success: false,
+            code: 'METHOD_NOT_ALLOWED',
+            error: `Method ${req.method} is not allowed on ${pathname}. Allowed: ${allowList}.`,
+          });
+          return res.toResponse();
+        }
         res.status(404).json({
           success: false,
           code: 'NOT_FOUND',
@@ -312,10 +339,16 @@ export class WebRouter {
         await this.errorHandler(err, req, res);
         return res.toResponse();
       }
+      const errMessage = err instanceof Error ? err.message : 'Unexpected server error.';
+      console.error('[Buddy Elder AI Router Error]', {
+        method: req.method,
+        path: req.path,
+        message: errMessage,
+      });
       res.status(500).json({
         success: false,
         code: 'SERVER_ERROR',
-        error: err instanceof Error ? err.message : 'Unexpected server error.',
+        error: isProductionRuntime() ? 'Unexpected server error.' : errMessage,
       });
       return res.toResponse();
     }

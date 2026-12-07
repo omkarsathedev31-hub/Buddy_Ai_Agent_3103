@@ -56,6 +56,21 @@ export function isVercelRuntime(): boolean {
   return Boolean(process.env.VERCEL_ENV?.trim() || process.env.VERCEL_URL?.trim());
 }
 
+export function isRailwayRuntime(): boolean {
+  const vars = [
+    'RAILWAY_ENVIRONMENT',
+    'RAILWAY_PROJECT_ID',
+    'RAILWAY_SERVICE_ID',
+    'RAILWAY_PUBLIC_DOMAIN',
+  ];
+  return vars.some((name) => Boolean((getRuntimeEnvVar(name) ?? '').trim()));
+}
+
+export function isProductionRuntime(): boolean {
+  if (isVercelRuntime() || isRailwayRuntime()) return true;
+  return (getRuntimeEnvVar('NODE_ENV') ?? '').trim().toLowerCase() === 'production';
+}
+
 export function getRuntimeEnvVar(name: string): string | undefined {
   const ctx = envContextStore.getStore();
   if (ctx && name in ctx) {
@@ -328,11 +343,16 @@ export function getJwtConfigStatus(): JwtConfigStatus {
       warning: null,
     };
   }
-  if (isVercelRuntime()) {
+  if (isProductionRuntime()) {
+    const locationHint = isVercelRuntime()
+      ? 'Vercel Project Settings -> Environment Variables'
+      : isRailwayRuntime()
+      ? 'Railway Service -> Variables'
+      : 'production environment variables';
     const reason =
       normalized && !isPlaceholderValue(normalized) && normalized.length < 16
         ? 'JWT_SECRET is shorter than 16 characters.'
-        : 'JWT_SECRET is not configured in Vercel Project Settings -> Environment Variables.';
+        : `JWT_SECRET is not configured in ${locationHint}.`;
     return {
       configured: false,
       source: 'missing',
@@ -360,20 +380,25 @@ export function getJwtSecret(): string {
   const raw = getRuntimeEnvVar('JWT_SECRET') || getRuntimeEnvVar('AUTH_JWT_SECRET');
   const normalized = normalizeJwtSecretValue(raw);
   if (normalized && !isPlaceholderValue(normalized)) {
-    if (isVercelRuntime() && normalized.length < 16) {
+    if (isProductionRuntime() && normalized.length < 16) {
       throw new JwtConfigError(
-        'JWT_SECRET in Vercel Environment Variables must be at least 16 characters (32+ random bytes recommended, e.g. "openssl rand -hex 32"). Update JWT_SECRET and redeploy.'
+        'JWT_SECRET in production environment variables must be at least 16 characters (32+ random bytes recommended, e.g. "openssl rand -hex 32"). Update JWT_SECRET and redeploy.'
       );
     }
     return normalized;
   }
 
-  // Never silently generate a random per-invocation secret on Vercel Serverless:
-  // concurrent/cold-started containers would sign and verify with different keys,
-  // immediately invalidating newly created sessions.
-  if (isVercelRuntime()) {
+  // Never silently generate a random per-invocation or per-process secret in production:
+  // concurrent/cold-started Vercel serverless containers and restarted servers would sign
+  // and verify with different keys, immediately invalidating active sessions.
+  if (isProductionRuntime()) {
+    const targetHint = isRailwayRuntime()
+      ? 'Railway Service -> Variables'
+      : isVercelRuntime()
+      ? 'Vercel Project Settings -> Environment Variables for both Production and Preview'
+      : 'production environment variables';
     throw new JwtConfigError(
-      'JWT_SECRET is not configured in Vercel Project Settings -> Environment Variables. Add a permanent random JWT_SECRET (e.g. "openssl rand -hex 32") for both Production and Preview, then redeploy.'
+      `JWT_SECRET is not configured in ${targetHint}. Add a permanent random JWT_SECRET (e.g. "openssl rand -hex 32") and redeploy.`
     );
   }
 

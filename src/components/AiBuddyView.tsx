@@ -60,6 +60,8 @@ export function AiBuddyView() {
   const [aiConfigMessage, setAiConfigMessage] = useState<string | null>(null);
   const [aiKeyWarning, setAiKeyWarning] = useState<string | null>(null);
   const [loadingList, setLoadingList] = useState(true);
+  const [listLoadFailed, setListLoadFailed] = useState(false);
+  const [failedMessageConvId, setFailedMessageConvId] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [retryCooldownSec, setRetryCooldownSec] = useState(0);
@@ -70,18 +72,27 @@ export function AiBuddyView() {
   const stopMicRef = useRef<(() => void) | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
   const sendingRef = useRef(false);
-  const initStartedRef = useRef(false);
+  const selectSeqRef = useRef(0);
+  const initializedUserIdRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (!initStartedRef.current) {
-      initStartedRef.current = true;
+    const activeUserId = user?.id ?? null;
+    if (!activeUserId) return;
+    if (initializedUserIdRef.current !== activeUserId) {
+      initializedUserIdRef.current = activeUserId;
+      setConversations([]);
+      setActiveConvId(null);
+      setMessages([]);
+      setSuggestions([]);
+      setError(null);
+      setLastFailedInput(null);
       void loadInitial();
     }
     return () => {
       stopSpeaking();
       stopMicRef.current?.();
     };
-  }, []);
+  }, [user?.id]);
 
   useEffect(() => {
     if (retryCooldownSec <= 0) return;
@@ -117,6 +128,9 @@ export function AiBuddyView() {
 
   async function loadInitial() {
     setLoadingList(true);
+    setListLoadFailed(false);
+    setFailedMessageConvId(null);
+    setError(null);
     try {
       const [statusRes, convRes] = await Promise.all([
         apiRequest<{
@@ -143,6 +157,7 @@ export function AiBuddyView() {
         await createConversation();
       }
     } catch (err) {
+      setListLoadFailed(true);
       setError(err instanceof ApiError ? err.message : 'Unable to load AI Buddy.');
     } finally {
       setLoadingList(false);
@@ -168,13 +183,20 @@ export function AiBuddyView() {
       setActiveConvId(created.id);
       persistActiveConvId(created.id);
       setMessages([]);
+      setListLoadFailed(false);
+      setFailedMessageConvId(null);
     } catch (err) {
+      if (conversations.length === 0) {
+        setListLoadFailed(true);
+      }
       setError(err instanceof ApiError || err instanceof Error ? err.message : 'Unable to start a new conversation.');
     }
   }
 
   async function selectConversation(id: string) {
+    const reqSeq = ++selectSeqRef.current;
     setError(null);
+    setFailedMessageConvId(null);
     setLastFailedInput(null);
     setRetryCooldownSec(0);
     setQuotaExhausted(false);
@@ -184,6 +206,7 @@ export function AiBuddyView() {
       const res = await apiRequest<{ conversation?: Conversation; messages?: ChatMessage[] }>(
         `/api/ai/conversations/${id}/messages`
       );
+      if (reqSeq !== selectSeqRef.current) return;
       const validMsgs = Array.isArray(res?.messages)
         ? res.messages.filter((m): m is ChatMessage => Boolean(m && typeof m.id === 'string'))
         : [];
@@ -197,6 +220,16 @@ export function AiBuddyView() {
         }
       }
     } catch (err) {
+      if (reqSeq !== selectSeqRef.current) return;
+      if (err instanceof ApiError && (err.status === 404 || err.code === 'CONVERSATION_NOT_FOUND')) {
+        persistActiveConvId(null);
+        setActiveConvId(null);
+        setMessages([]);
+        setConversations((prev) => prev.filter((c) => c && c.id !== id));
+        setError('That conversation was removed or is no longer available. Start a new conversation to continue.');
+        return;
+      }
+      setFailedMessageConvId(id);
       setError(err instanceof ApiError ? err.message : 'Unable to load conversation messages.');
     }
   }
@@ -273,20 +306,55 @@ export function AiBuddyView() {
         persistActiveConvId(convId);
       }
 
-      const res = await apiRequest<{
-        success?: boolean;
-        reply?: string;
-        response?: string;
-        conversationId?: string;
-        userMessage?: ChatMessage;
-        assistantMessage?: ChatMessage;
-        suggestions?: string[];
-        title?: string;
-      }>(`/api/ai/conversations/${convId}/messages`, {
-        method: 'POST',
-        body: { message: content, language: chatLang },
-        timeoutMs: 40_000,
-      });
+      const postMessageToConversation = (cid: string) =>
+        apiRequest<{
+          success?: boolean;
+          reply?: string;
+          response?: string;
+          conversationId?: string;
+          userMessage?: ChatMessage;
+          assistantMessage?: ChatMessage;
+          suggestions?: string[];
+          title?: string;
+        }>(`/api/ai/conversations/${cid}/messages`, {
+          method: 'POST',
+          body: { message: content, language: chatLang },
+          timeoutMs: 40_000,
+        });
+
+      let res;
+      try {
+        res = await postMessageToConversation(convId);
+      } catch (sendErr) {
+        // Keep missing/deleted conversation IDs strictly separate from user authentication:
+        // if a conversation was removed in another tab (404), create a fresh thread once.
+        if (
+          sendErr instanceof ApiError &&
+          (sendErr.status === 404 || sendErr.code === 'CONVERSATION_NOT_FOUND')
+        ) {
+          const staleId = convId;
+          const recreated = await apiRequest<{ conversation?: Conversation }>('/api/ai/conversations', {
+            method: 'POST',
+            body: { language: chatLang },
+          });
+          if (!recreated?.conversation?.id) {
+            throw sendErr;
+          }
+          const freshConv = recreated.conversation;
+          convId = freshConv.id;
+          targetConvId = convId;
+          setConversations((prev) => [
+            freshConv,
+            ...prev.filter((c): c is Conversation => Boolean(c?.id && c.id !== staleId)),
+          ]);
+          setActiveConvId(convId);
+          persistActiveConvId(convId);
+          setMessages([]);
+          res = await postMessageToConversation(convId);
+        } else {
+          throw sendErr;
+        }
+      }
 
       const replyText = typeof res?.reply === 'string' && res.reply.trim() ? res.reply : res?.response;
       const nowIso = new Date().toISOString();
@@ -668,7 +736,7 @@ export function AiBuddyView() {
                   </p>
                 )}
               </div>
-              {lastFailedInput && (
+              {lastFailedInput ? (
                 <button
                   type="button"
                   disabled={sending || retryCooldownSec > 0}
@@ -680,7 +748,27 @@ export function AiBuddyView() {
                   <RefreshCw className="w-4 h-4" />
                   <span>{retryCooldownSec > 0 ? `Retry in ${retryCooldownSec}s` : t(chatLang, 'retry')}</span>
                 </button>
-              )}
+              ) : failedMessageConvId ? (
+                <button
+                  type="button"
+                  disabled={loadingList}
+                  onClick={() => void selectConversation(failedMessageConvId)}
+                  className="min-h-[44px] px-4 rounded-xl disabled:opacity-60 bg-red-700 hover:bg-red-800 text-white text-sm font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer"
+                >
+                  <RefreshCw className="w-4 h-4" />
+                  <span>{t(chatLang, 'retry')}</span>
+                </button>
+              ) : listLoadFailed ? (
+                <button
+                  type="button"
+                  disabled={loadingList}
+                  onClick={() => void loadInitial()}
+                  className="min-h-[44px] px-4 rounded-xl disabled:opacity-60 bg-red-700 hover:bg-red-800 text-white text-sm font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer"
+                >
+                  <RefreshCw className="w-4 h-4" />
+                  <span>{t(chatLang, 'retry')}</span>
+                </button>
+              ) : null}
             </div>
           )}
 

@@ -108,7 +108,7 @@ export function MessagingOnboardingView() {
   }
 
   function copyValue(value: string, target: 'number' | 'hello') {
-    void navigator.clipboard?.writeText(value);
+    void navigator.clipboard?.writeText(value).catch(() => {});
     setCopiedTarget(target);
     setTimeout(() => setCopiedTarget(null), 2000);
   }
