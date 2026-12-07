@@ -287,10 +287,14 @@ export function buildPgPoolConfig(connectionString: string): pg.PoolConfig {
     ssl,
     max,
     idleTimeoutMillis: 10_000,
-    connectionTimeoutMillis: 10_000,
+    connectionTimeoutMillis: PG_CONNECTION_TIMEOUT_MS,
+    query_timeout: PG_QUERY_TIMEOUT_MS,
     allowExitOnIdle: true,
   };
 }
+
+export const PG_CONNECTION_TIMEOUT_MS = 6_000;
+export const PG_QUERY_TIMEOUT_MS = 8_000;
 
 export class PgDbClient implements DbClient {
   readonly engine = 'postgres' as const;

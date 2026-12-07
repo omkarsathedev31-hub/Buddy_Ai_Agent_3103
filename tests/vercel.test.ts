@@ -2653,6 +2653,290 @@ test('Production-readiness gate: Vercel handler 413 cap, zero node:sqlite in api
   assert.ok(!appCtxSrc.includes('DATABASE_URL') && !appCtxSrc.includes('POSTGRES_URL'));
 });
 
+test('Timeout budgets, strict AI deadline, /api/health/database, X-Request-Id tracing, 504 DATABASE_TIMEOUT, and retry deduplication', async () => {
+  const {
+    AI_ATTEMPT_TIMEOUT_MS,
+    AI_SERVER_REQUEST_CEILING_MS,
+    AI_TOTAL_BUDGET_MS,
+    SCAM_AI_TOTAL_BUDGET_MS,
+    AiServiceError,
+    clearModelDiscoveryCacheForTests,
+    generateBuddyReply,
+  } = await import('../server/ai.ts');
+  const { buildPgPoolConfig, PG_CONNECTION_TIMEOUT_MS, PG_QUERY_TIMEOUT_MS } = await import('../server/pg-db.ts');
+  const { AI_CHAT_TIMEOUT_MS, DEFAULT_API_TIMEOUT_MS } = await import('../src/lib/api.ts');
+
+  // 1. Unified timeout budget consistency inside vercel.json maxDuration: 30s
+  const vercelJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'vercel.json'), 'utf8')) as {
+    functions?: Record<string, { maxDuration?: number }>;
+  };
+  const maxDurationMs = (vercelJson.functions?.['api/index.ts']?.maxDuration ?? 30) * 1000;
+  assert.equal(maxDurationMs, 30_000);
+  assert.equal(PG_CONNECTION_TIMEOUT_MS, 6_000);
+  assert.equal(PG_QUERY_TIMEOUT_MS, 8_000);
+  assert.equal(DEFAULT_API_TIMEOUT_MS, 15_000);
+  assert.equal(AI_CHAT_TIMEOUT_MS, 28_000);
+  assert.ok(AI_ATTEMPT_TIMEOUT_MS <= 10_000);
+  assert.ok(AI_TOTAL_BUDGET_MS <= AI_SERVER_REQUEST_CEILING_MS);
+  assert.ok(AI_SERVER_REQUEST_CEILING_MS < AI_CHAT_TIMEOUT_MS);
+  assert.ok(AI_CHAT_TIMEOUT_MS < maxDurationMs);
+  assert.ok(SCAM_AI_TOTAL_BUDGET_MS < AI_SERVER_REQUEST_CEILING_MS);
+
+  const pgCfg = buildPgPoolConfig('postgresql://user:pass@ep-demo-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require');
+  assert.equal(pgCfg.connectionTimeoutMillis, 6_000);
+  assert.equal(pgCfg.query_timeout, 8_000);
+
+  // 2. Strict overall AI budgetMs: hanging upstream aborts promptly with 504 AI_TIMEOUT and never runs discovery loop
+  let discoveryCalls = 0;
+  let generateCalls = 0;
+  let shouldSucceed = false;
+  const openTimers = new Set<ReturnType<typeof setTimeout>>();
+  const mockGemini = http.createServer((req, res) => {
+    const url = req.url || '';
+    if (req.method === 'GET' && url.includes('/models')) {
+      discoveryCalls++;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ models: [] }));
+      return;
+    }
+    if (req.method === 'POST' && url.includes(':generateContent')) {
+      generateCalls++;
+      if (shouldSucceed) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  role: 'model',
+                  parts: [{ text: JSON.stringify({ reply: 'Hello! Here is your answer.', suggestions: ['Next?'] }) }],
+                },
+                finishReason: 'STOP',
+              },
+            ],
+          })
+        );
+        return;
+      }
+      // Simulate hung upstream beyond budget
+      const t = setTimeout(() => {
+        openTimers.delete(t);
+        if (!res.writableEnded) {
+          res.writeHead(504, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'late timeout' } }));
+        }
+      }, 5_000);
+      openTimers.add(t);
+      req.on('close', () => {
+        clearTimeout(t);
+        openTimers.delete(t);
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => mockGemini.listen(0, '127.0.0.1', () => resolve()));
+  const prevBaseUrl = process.env.GOOGLE_GEMINI_BASE_URL;
+  const prevApiKey = process.env.GEMINI_API_KEY;
+  const prevPrimary = process.env.GEMINI_MODEL;
+  const prevFallback = process.env.GEMINI_FALLBACK_MODEL;
+
+  try {
+    const geminiAddr = mockGemini.address() as { port: number };
+    process.env.GOOGLE_GEMINI_BASE_URL = `http://127.0.0.1:${geminiAddr.port}`;
+    process.env.GEMINI_API_KEY = 'AIzaSyTestKeyForTimeoutBudgetCheck000000';
+    process.env.GEMINI_MODEL = 'gemini-2.5-flash';
+    process.env.GEMINI_FALLBACK_MODEL = 'gemini-2.5-flash-lite';
+    clearModelDiscoveryCacheForTests();
+
+    const t0 = Date.now();
+    await assert.rejects(
+      () =>
+        generateBuddyReply({
+          history: [],
+          userMessage: 'How do I adjust brightness?',
+          language: 'en',
+          userName: 'Asha',
+          budgetMs: 220,
+          attemptTimeoutMs: 140,
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof AiServiceError);
+        assert.equal(err.code, 'AI_TIMEOUT');
+        assert.equal(err.statusCode, 504);
+        return true;
+      }
+    );
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 700, `Expected generateBuddyReply to finish promptly within budget, took ${elapsed}ms`);
+    assert.equal(discoveryCalls, 0, 'Model discovery must NOT run after AI_TIMEOUT');
+    assert.ok(generateCalls >= 1 && generateCalls <= 2, `Expected 1-2 attempts max, got ${generateCalls}`);
+
+    // 3. /api/health/database + X-Request-Id + retry deduplication + 504 DATABASE_TIMEOUT
+    const pglite = new PGlite();
+    const pool = createPglitePoolAdapter(pglite);
+    await runPostgresMigrations(pool);
+    const db = new PgDbClient(pool);
+    const { server, baseUrl } = await startVercelTestServer(db, {
+      GEMINI_API_KEY: 'AIzaSyTestKeyForTimeoutBudgetCheck000000',
+      GOOGLE_GEMINI_BASE_URL: `http://127.0.0.1:${geminiAddr.port}`,
+    });
+    try {
+      const customReqId = 'trace-req-2026-abc123';
+      const dbHealthRes = await fetch(`${baseUrl}/api/health/database`, {
+        headers: { 'X-Request-Id': customReqId, Origin: 'https://buddy-ai-agent-3103.vercel.app' },
+      });
+      assert.equal(dbHealthRes.status, 200);
+      assert.equal(dbHealthRes.headers.get('x-request-id'), customReqId);
+      assert.match(dbHealthRes.headers.get('access-control-expose-headers') || '', /X-Request-Id/i);
+      const dbHealthJson = (await dbHealthRes.json()) as {
+        ok: boolean;
+        status: string;
+        requestId: string;
+        database: { engine: string; connected: boolean; schemaReady: boolean; tableCount: number };
+      };
+      assert.equal(dbHealthJson.ok, true);
+      assert.equal(dbHealthJson.status, 'ok');
+      assert.equal(dbHealthJson.requestId, customReqId);
+      assert.equal(dbHealthJson.database.engine, 'postgresql');
+      assert.equal(dbHealthJson.database.connected, true);
+      assert.equal(dbHealthJson.database.schemaReady, true);
+      assert.ok(dbHealthJson.database.tableCount >= 21);
+
+      // Generated X-Request-Id when invalid/absent header is supplied
+      const autoReqRes = await fetch(`${baseUrl}/health`, {
+        headers: { 'X-Request-Id': 'bad id with spaces!' },
+      });
+      assert.equal(autoReqRes.status, 200);
+      const generatedId = autoReqRes.headers.get('x-request-id') || '';
+      assert.match(generatedId, /^[0-9a-f-]{36}$/i);
+
+      // Register, create conversation, seed an unanswered user turn (simulating prior failed send), then retry same message -> zero duplicates!
+      const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'BuddyElderAI' },
+        body: JSON.stringify({
+          name: 'Retry Dedup Senior',
+          email: 'retrydedup@example.com',
+          password: 'ValidPassword!123',
+          role: 'senior',
+        }),
+      });
+      assert.equal(regRes.status, 201);
+      const regJson = (await regRes.json()) as { token: string };
+
+      const convRes = await fetch(`${baseUrl}/api/ai/conversations`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'BuddyElderAI',
+          Authorization: `Bearer ${regJson.token}`,
+        },
+        body: JSON.stringify({ language: 'en' }),
+      });
+      assert.equal(convRes.status, 201);
+      const convJson = (await convRes.json()) as { conversation: { id: string } };
+      const convId = convJson.conversation.id;
+
+      const existingMsgId = 'prior-unanswered-user-msg-1';
+      const ts = new Date(Date.now() - 2_000).toISOString();
+      await db.execute(
+        `INSERT INTO messages (id, conversation_id, role, content, language, created_at) VALUES (?, ?, 'user', ?, 'en', ?)`,
+        [existingMsgId, convId, 'How do I make text bigger?', ts]
+      );
+
+      shouldSucceed = true;
+      const retryRes = await fetch(`${baseUrl}/api/ai/conversations/${convId}/messages`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'BuddyElderAI',
+          Authorization: `Bearer ${regJson.token}`,
+        },
+        body: JSON.stringify({ message: 'How do I make text bigger?', language: 'en' }),
+      });
+      assert.equal(retryRes.status, 200);
+      const retryJson = (await retryRes.json()) as {
+        success: boolean;
+        requestId: string;
+        userMessage: { id: string };
+        assistantMessage: { content: string };
+      };
+      assert.equal(retryJson.success, true);
+      assert.ok(retryJson.requestId);
+      assert.equal(retryJson.userMessage.id, existingMsgId, 'Retrying unanswered message must reuse existing user row');
+
+      const storedMsgs = await db.queryAll<{ id: string; role: string }>(
+        `SELECT id, role FROM messages WHERE conversation_id = ? ORDER BY created_at ASC`,
+        [convId]
+      );
+      assert.equal(storedMsgs.filter((m) => m.role === 'user').length, 1, 'No duplicate user messages allowed on retry');
+      assert.equal(storedMsgs.filter((m) => m.role === 'assistant').length, 1);
+
+      // 4. Verify 504 DATABASE_TIMEOUT classification when DB query throws a query read timeout
+      const origQueryAll = db.queryAll.bind(db);
+      db.queryAll = async () => {
+        throw new Error('Query read timeout');
+      };
+      try {
+        const timeoutRes = await fetch(`${baseUrl}/api/ai/conversations`, {
+          headers: { Authorization: `Bearer ${regJson.token}` },
+        });
+        assert.equal(timeoutRes.status, 504);
+        const timeoutJson = (await timeoutRes.json()) as { code: string; requestId: string };
+        assert.equal(timeoutJson.code, 'DATABASE_TIMEOUT');
+        assert.ok(timeoutJson.requestId);
+      } finally {
+        db.queryAll = origQueryAll;
+      }
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await pglite.close();
+    }
+
+    // 5. /api/health/database returns 503 JSON when DATABASE_URL is missing on Vercel
+    const { handleVercelRequest } = await import('../server/vercel-handler.ts');
+    const noDbServer = http.createServer((req, res) => {
+      void handleVercelRequest(req as VercelIncomingRequest, res, {
+        env: { NODE_ENV: 'production', VERCEL: '1', DATABASE_URL: '', POSTGRES_URL: '' },
+      });
+    });
+    await new Promise<void>((resolve) => noDbServer.listen(0, '127.0.0.1', () => resolve()));
+    try {
+      const addr = noDbServer.address() as { port: number };
+      const degradedRes = await fetch(`http://127.0.0.1:${addr.port}/api/health/database`);
+      assert.equal(degradedRes.status, 503);
+      const degradedJson = (await degradedRes.json()) as {
+        ok: boolean;
+        status: string;
+        database: { connected: boolean };
+      };
+      assert.equal(degradedJson.ok, false);
+      assert.equal(degradedJson.status, 'error');
+      assert.equal(degradedJson.database.connected, false);
+    } finally {
+      noDbServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => noDbServer.close(() => resolve()));
+    }
+  } finally {
+    for (const t of openTimers) clearTimeout(t);
+    openTimers.clear();
+    mockGemini.closeAllConnections?.();
+    await new Promise<void>((resolve) => mockGemini.close(() => resolve()));
+    if (prevBaseUrl === undefined) delete process.env.GOOGLE_GEMINI_BASE_URL;
+    else process.env.GOOGLE_GEMINI_BASE_URL = prevBaseUrl;
+    if (prevApiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevApiKey;
+    if (prevPrimary === undefined) delete process.env.GEMINI_MODEL;
+    else process.env.GEMINI_MODEL = prevPrimary;
+    if (prevFallback === undefined) delete process.env.GEMINI_FALLBACK_MODEL;
+    else process.env.GEMINI_FALLBACK_MODEL = prevFallback;
+    clearModelDiscoveryCacheForTests();
+  }
+});
+
 
 
 

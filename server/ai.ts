@@ -110,8 +110,13 @@ const MAX_TRANSIENT_RETRIES = 2;
 const MODEL_DISCOVERY_TTL_MS = 5 * 60 * 1000;
 const NOT_FOUND_MODEL_TTL_MS = 30 * 60 * 1000;
 const WORKING_MODEL_TTL_MS = 10 * 60 * 1000;
-const AI_ATTEMPT_TIMEOUT_MS = 10000;
-const AI_TOTAL_BUDGET_MS = 22000;
+export const AI_ATTEMPT_TIMEOUT_MS = 10_000;
+export const AI_TOTAL_BUDGET_MS = 20_000;
+export const AI_MIN_ATTEMPT_WINDOW_MS = 2_500;
+export const AI_TIMEOUT_FALLBACK_MIN_MS = 4_000;
+export const AI_DISCOVERY_TIMEOUT_MS = 3_000;
+export const AI_SERVER_REQUEST_CEILING_MS = 24_000;
+export const SCAM_AI_TOTAL_BUDGET_MS = 18_000;
 
 const VERIFIED_MODEL_PRIORITY = [
   'gemini-2.5-flash',
@@ -209,7 +214,8 @@ export function filterAndRankGeminiChatModels(
 
 export async function discoverAvailableGeminiModels(
   ai: GoogleGenAI,
-  cacheScope = getAiCacheScope()
+  cacheScope = getAiCacheScope(),
+  timeoutMs = AI_DISCOVERY_TIMEOUT_MS
 ): Promise<string[]> {
   const cacheKey = cacheScope;
   const cached = discoveredModelsCache.get(cacheKey);
@@ -217,10 +223,14 @@ export async function discoverAvailableGeminiModels(
     return cached.models;
   }
 
+  const discoveryStartedAt = Date.now();
+  const clampedTimeoutMs = Math.max(250, Math.min(timeoutMs, 6_000));
+  const discoveryDeadline = discoveryStartedAt + clampedTimeoutMs;
+
   try {
     const pager = await withAttemptTimeout(
       () => ai.models.list({ config: { pageSize: 100 } }),
-      6000
+      clampedTimeoutMs
     );
     const collected: Array<{ name?: string; supportedActions?: string[] }> = Array.isArray(
       (pager as { page?: unknown }).page
@@ -228,7 +238,9 @@ export async function discoverAvailableGeminiModels(
       ? [...((pager as { page: Array<{ name?: string; supportedActions?: string[] }> }).page)]
       : [];
 
+    const remainingForPage2 = discoveryDeadline - Date.now();
     if (
+      remainingForPage2 >= 800 &&
       collected.length > 0 &&
       typeof (pager as { hasNextPage?: () => boolean }).hasNextPage === 'function' &&
       (pager as { hasNextPage: () => boolean }).hasNextPage() &&
@@ -239,7 +251,7 @@ export async function discoverAvailableGeminiModels(
         const page2 = await withAttemptTimeout(
           () =>
             (pager as { nextPage: () => Promise<Array<{ name?: string; supportedActions?: string[] }>> }).nextPage(),
-          4000
+          remainingForPage2
         );
         if (Array.isArray(page2)) collected.push(...page2);
       } catch {
@@ -916,7 +928,10 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function withAttemptTimeout<T>(fn: (signal: AbortSignal) => Promise<T>, timeoutMs = 25000): Promise<T> {
+function withAttemptTimeout<T>(
+  fn: (signal: AbortSignal) => Promise<T>,
+  timeoutMs = AI_ATTEMPT_TIMEOUT_MS
+): Promise<T> {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
@@ -1063,6 +1078,8 @@ export async function generateBuddyReply(params: {
   userMessage: string;
   language: SupportedLanguage;
   userName: string;
+  budgetMs?: number;
+  attemptTimeoutMs?: number;
 }): Promise<{
   reply: string;
   suggestions: string[];
@@ -1073,7 +1090,25 @@ export async function generateBuddyReply(params: {
   retryCount: number;
 }> {
   const startedAt = Date.now();
-  const budgetDeadline = startedAt + AI_TOTAL_BUDGET_MS;
+  const effectiveBudgetMs =
+    typeof params.budgetMs === 'number' && Number.isFinite(params.budgetMs) && params.budgetMs > 0
+      ? Math.min(params.budgetMs, AI_TOTAL_BUDGET_MS)
+      : AI_TOTAL_BUDGET_MS;
+  const effectiveAttemptCapMs =
+    typeof params.attemptTimeoutMs === 'number' &&
+    Number.isFinite(params.attemptTimeoutMs) &&
+    params.attemptTimeoutMs > 0
+      ? Math.min(params.attemptTimeoutMs, effectiveBudgetMs)
+      : Math.min(AI_ATTEMPT_TIMEOUT_MS, effectiveBudgetMs);
+  const minAttemptWindowMs = Math.min(
+    AI_MIN_ATTEMPT_WINDOW_MS,
+    Math.max(25, Math.floor(effectiveAttemptCapMs * 0.25))
+  );
+  const timeoutFallbackMinMs = Math.min(
+    AI_TIMEOUT_FALLBACK_MIN_MS,
+    Math.max(50, Math.floor(effectiveAttemptCapMs * 0.5))
+  );
+  const budgetDeadline = startedAt + effectiveBudgetMs;
   const ai = getClient();
   const cacheScope = getAiCacheScope();
   const candidateModels = buildEffectiveCandidateModels(cacheScope);
@@ -1127,6 +1162,11 @@ export async function generateBuddyReply(params: {
   let totalFailures = 0;
 
   const invokeModel = async (modelName: string) => {
+    const remainingMs = budgetDeadline - Date.now();
+    if (remainingMs < minAttemptWindowMs) {
+      throw new Error('ETIMEDOUT: AI service request budget exhausted');
+    }
+    const clampedAttemptTimeoutMs = Math.max(1, Math.min(effectiveAttemptCapMs, remainingMs));
     const response = await withAttemptTimeout(
       (signal) =>
         ai.models.generateContent({
@@ -1134,7 +1174,7 @@ export async function generateBuddyReply(params: {
           contents,
           config: buildBuddyChatConfig(systemInstruction, signal, modelName),
         }),
-      AI_ATTEMPT_TIMEOUT_MS
+      clampedAttemptTimeoutMs
     );
 
     const raw = extractCandidateText(
@@ -1157,8 +1197,12 @@ export async function generateBuddyReply(params: {
     };
   };
 
-  // Phase 1: Fast failover across primary & configured fallback model(s)
+  // Phase 1: Fast failover across primary & configured fallback model(s), strictly inside budgetDeadline
+  let timeoutFallbacksUsed = 0;
   for (let idx = 0; idx < candidateModels.length; idx++) {
+    if (idx > 0 && budgetDeadline - Date.now() < minAttemptWindowMs) {
+      break;
+    }
     const modelName = candidateModels[idx];
     const hasNextFallback = idx < candidateModels.length - 1;
     attemptedModels.push(modelName);
@@ -1175,12 +1219,32 @@ export async function generateBuddyReply(params: {
       lastClassified = classified;
       failedAttempts.push({ model: modelName, rawErr: err, classified });
 
-      if (hasNextFallback && shouldTryFallbackModel(classified)) {
+      const remainingAfterErr = budgetDeadline - Date.now();
+      if (classified.code === 'AI_TIMEOUT') {
+        if (hasNextFallback && timeoutFallbacksUsed < 1 && remainingAfterErr >= timeoutFallbackMinMs) {
+          timeoutFallbacksUsed++;
+          const nextModel = candidateModels[idx + 1];
+          console.warn('[Buddy AI Model Fallback]', {
+            fromModel: modelName,
+            toModel: nextModel,
+            reasonCode: classified.code,
+            remainingBudgetMs: remainingAfterErr,
+            upstreamStatus: classified.upstreamStatus ?? null,
+            geminiErrorCode: classified.geminiErrorCode ?? null,
+            timestamp: new Date().toISOString(),
+          });
+          continue;
+        }
+        break;
+      }
+
+      if (hasNextFallback && shouldTryFallbackModel(classified) && remainingAfterErr >= minAttemptWindowMs) {
         const nextModel = candidateModels[idx + 1];
         console.warn('[Buddy AI Model Fallback]', {
           fromModel: modelName,
           toModel: nextModel,
           reasonCode: classified.code,
+          remainingBudgetMs: remainingAfterErr,
           upstreamStatus: classified.upstreamStatus ?? null,
           geminiErrorCode: classified.geminiErrorCode ?? null,
           timestamp: new Date().toISOString(),
@@ -1194,16 +1258,24 @@ export async function generateBuddyReply(params: {
     }
   }
 
-  // Phase 1b: If all static candidates hit model/overload/rate-limit errors, discover verified
-  // available chat models for this API key (excludes deprecated 1.5/2.0 and non-text models).
-  if (lastClassified && shouldTryFallbackModel(lastClassified) && Date.now() < budgetDeadline) {
-    const available = await discoverAvailableGeminiModels(ai, cacheScope);
+  // Phase 1b: If all static candidates hit non-timeout model/overload/rate-limit errors, discover verified
+  // available chat models for this API key (never triggered after AI_TIMEOUT to avoid exceeding Vercel maxDuration).
+  const remainingBeforeDiscovery = budgetDeadline - Date.now();
+  const minDiscoveryRequirement = Math.min(AI_DISCOVERY_TIMEOUT_MS, effectiveAttemptCapMs) + minAttemptWindowMs;
+  if (
+    lastClassified &&
+    lastClassified.code !== 'AI_TIMEOUT' &&
+    shouldTryFallbackModel(lastClassified) &&
+    remainingBeforeDiscovery >= minDiscoveryRequirement
+  ) {
+    const discoveryCap = Math.min(AI_DISCOVERY_TIMEOUT_MS, remainingBeforeDiscovery - minAttemptWindowMs);
+    const available = await discoverAvailableGeminiModels(ai, cacheScope, discoveryCap);
     const extraCandidates = available
       .filter((m) => !attemptedSet.has(m) && !isModelKnownNotFound(cacheScope, m))
       .slice(0, 4);
 
     for (const extraModel of extraCandidates) {
-      if (Date.now() >= budgetDeadline) break;
+      if (budgetDeadline - Date.now() < minAttemptWindowMs) break;
       const prevModel = attemptedModels[attemptedModels.length - 1] ?? candidateModels[0];
       console.warn('[Buddy AI Verified Model Fallback]', {
         fromModel: prevModel,
@@ -1227,14 +1299,14 @@ export async function generateBuddyReply(params: {
         lastClassified = classified;
         failedAttempts.push({ model: extraModel, rawErr: err, classified });
 
-        if (!shouldTryFallbackModel(classified)) {
+        if (classified.code === 'AI_TIMEOUT' || !shouldTryFallbackModel(classified)) {
           break;
         }
       }
     }
   }
 
-  // Phase 2: Bounded exponential backoff + jitter retry ONLY for transient 503/429/network failures
+  // Phase 2: Bounded exponential backoff + jitter retry ONLY for transient non-timeout 503/429/network failures
   const activeRetryTargets = failedAttempts.filter((a) => {
     if (
       a.classified.code === 'AI_AUTH_ERROR' ||
@@ -1243,7 +1315,8 @@ export async function generateBuddyReply(params: {
       a.classified.code === 'AI_MODEL_ERROR' ||
       a.classified.code === 'AI_BAD_REQUEST' ||
       a.classified.code === 'AI_SAFETY_BLOCK' ||
-      a.classified.code === 'AI_CONFIG_ERROR'
+      a.classified.code === 'AI_CONFIG_ERROR' ||
+      a.classified.code === 'AI_TIMEOUT'
     ) {
       return false;
     }
@@ -1253,17 +1326,20 @@ export async function generateBuddyReply(params: {
   if (
     activeRetryTargets.length > 0 &&
     lastClassified &&
+    lastClassified.code !== 'AI_TIMEOUT' &&
     shouldTryFallbackModel(lastClassified) &&
-    Date.now() < budgetDeadline
+    budgetDeadline - Date.now() >= minAttemptWindowMs
   ) {
     let lastRawErr = activeRetryTargets[0].rawErr;
     let lastReasonCode = activeRetryTargets[0].classified.code;
     let lastGeminiCode = activeRetryTargets[0].classified.geminiErrorCode ?? null;
 
     for (let retryAttempt = 1; retryAttempt <= MAX_TRANSIENT_RETRIES; retryAttempt++) {
-      if (activeRetryTargets.length === 0 || Date.now() >= budgetDeadline) break;
+      const remainingBeforeRetry = budgetDeadline - Date.now();
+      if (activeRetryTargets.length === 0 || remainingBeforeRetry < minAttemptWindowMs) break;
       const delayMs = getRetryDelayMs(lastRawErr, retryAttempt);
       if (delayMs === null) break;
+      if (delayMs + minAttemptWindowMs > remainingBeforeRetry) break;
 
       const targetIdx = retryAttempt % activeRetryTargets.length;
       const targetEntry = activeRetryTargets[targetIdx];
@@ -1273,12 +1349,14 @@ export async function generateBuddyReply(params: {
         attempt: retryAttempt,
         maxRetries: MAX_TRANSIENT_RETRIES,
         delayMs,
+        remainingBudgetMs: remainingBeforeRetry,
         reasonCode: lastReasonCode,
         geminiErrorCode: lastGeminiCode,
         timestamp: new Date().toISOString(),
       });
 
       await sleep(delayMs);
+      if (budgetDeadline - Date.now() < minAttemptWindowMs) break;
 
       try {
         return await invokeModel(targetModel);
@@ -1297,7 +1375,8 @@ export async function generateBuddyReply(params: {
         if (
           classified.code === 'AI_AUTH_ERROR' ||
           classified.code === 'AI_PERMISSION_ERROR' ||
-          classified.code === 'AI_BAD_REQUEST'
+          classified.code === 'AI_BAD_REQUEST' ||
+          classified.code === 'AI_TIMEOUT'
         ) {
           break;
         }
@@ -1547,14 +1626,19 @@ export async function analyzeScamContent(params: {
   const candidateModels = [...buildEffectiveCandidateModels(cacheScope)];
   const attemptedScamModels = new Set<string>();
   const scamAiTimeoutMs = isVercelRuntime() ? 8000 : 10000;
+  const scamBudgetDeadline = Date.now() + SCAM_AI_TOTAL_BUDGET_MS;
+  let scamTimeoutFallbacksUsed = 0;
   let lastClassified: AiServiceError | null = null;
   let discoveredExpanded = false;
 
   for (let idx = 0; idx < candidateModels.length; idx++) {
+    const remainingMs = scamBudgetDeadline - Date.now();
+    if (remainingMs < AI_MIN_ATTEMPT_WINDOW_MS) break;
     const modelName = candidateModels[idx];
     if (attemptedScamModels.has(modelName)) continue;
     attemptedScamModels.add(modelName);
     const hasNextFallback = idx < candidateModels.length - 1;
+    const clampedTimeoutMs = Math.min(scamAiTimeoutMs, remainingMs);
     try {
       const ai = getClient();
       const response = await withAttemptTimeout(
@@ -1585,7 +1669,7 @@ export async function analyzeScamContent(params: {
               },
             },
           }),
-        scamAiTimeoutMs
+        clampedTimeoutMs
       );
 
       const rawText = extractCandidateText(
@@ -1648,23 +1732,52 @@ export async function analyzeScamContent(params: {
       recordModelOutcome(cacheScope, modelName, classified);
       lastClassified = classified;
 
-      if (!hasNextFallback && !discoveredExpanded && shouldTryFallbackModel(classified)) {
-        discoveredExpanded = true;
-        const available = await discoverAvailableGeminiModels(getClient(), cacheScope);
-        const extras = available
-          .filter((m) => !attemptedScamModels.has(m) && !isModelKnownNotFound(cacheScope, m))
-          .slice(0, 4);
-        candidateModels.push(...extras);
-      }
+      const remainingAfterErr = scamBudgetDeadline - Date.now();
+      if (classified.code === 'AI_TIMEOUT') {
+        if (
+          idx < candidateModels.length - 1 &&
+          scamTimeoutFallbacksUsed < 1 &&
+          remainingAfterErr >= AI_TIMEOUT_FALLBACK_MIN_MS
+        ) {
+          scamTimeoutFallbacksUsed++;
+          console.warn('[Buddy Scam Check Fallback Switch]', {
+            fromModel: modelName,
+            toModel: candidateModels[idx + 1],
+            reasonCode: classified.code,
+            remainingBudgetMs: remainingAfterErr,
+            timestamp: new Date().toISOString(),
+          });
+          continue;
+        }
+      } else {
+        if (
+          !hasNextFallback &&
+          !discoveredExpanded &&
+          shouldTryFallbackModel(classified) &&
+          remainingAfterErr >= AI_DISCOVERY_TIMEOUT_MS + AI_MIN_ATTEMPT_WINDOW_MS
+        ) {
+          discoveredExpanded = true;
+          const discoveryCap = Math.min(AI_DISCOVERY_TIMEOUT_MS, remainingAfterErr - AI_MIN_ATTEMPT_WINDOW_MS);
+          const available = await discoverAvailableGeminiModels(getClient(), cacheScope, discoveryCap);
+          const extras = available
+            .filter((m) => !attemptedScamModels.has(m) && !isModelKnownNotFound(cacheScope, m))
+            .slice(0, 4);
+          candidateModels.push(...extras);
+        }
 
-      if (idx < candidateModels.length - 1 && shouldTryFallbackModel(classified)) {
-        console.warn('[Buddy Scam Check Fallback Switch]', {
-          fromModel: modelName,
-          toModel: candidateModels[idx + 1],
-          reasonCode: classified.code,
-          timestamp: new Date().toISOString(),
-        });
-        continue;
+        if (
+          idx < candidateModels.length - 1 &&
+          shouldTryFallbackModel(classified) &&
+          scamBudgetDeadline - Date.now() >= AI_MIN_ATTEMPT_WINDOW_MS
+        ) {
+          console.warn('[Buddy Scam Check Fallback Switch]', {
+            fromModel: modelName,
+            toModel: candidateModels[idx + 1],
+            reasonCode: classified.code,
+            timestamp: new Date().toISOString(),
+          });
+          continue;
+        }
       }
       console.warn('[Buddy Scam Check Fallback]', {
         endpoint: '/api/scam/analyze',

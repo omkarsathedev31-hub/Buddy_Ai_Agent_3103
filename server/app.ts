@@ -10,7 +10,14 @@ import {
   type SupportedLanguage,
   type UserRole,
 } from '../shared/types.ts';
-import { analyzeScamContent, AiServiceError, generateBuddyReply, getAiStatus } from './ai.ts';
+import {
+  AI_SERVER_REQUEST_CEILING_MS,
+  AI_TOTAL_BUDGET_MS,
+  analyzeScamContent,
+  AiServiceError,
+  generateBuddyReply,
+  getAiStatus,
+} from './ai.ts';
 import { runGeminiDiagnostics } from './ai-diagnostics.ts';
 import {
   clearSessionCookie,
@@ -337,8 +344,14 @@ function parseJsonNumberArray(raw: string): number[] {
 export function createApiRouter(): WebRouter {
   const router = new WebRouter();
 
-  // Security headers & explicit origin-allowlist CORS (never wildcard * with credentials)
+  const REQUEST_ID_RE = /^[a-zA-Z0-9._-]{8,64}$/;
+
+  // Security headers, request correlation ID, & explicit origin-allowlist CORS (never wildcard * with credentials)
   router.use(async (req, res, next) => {
+    const incomingReqId = typeof req.headers['x-request-id'] === 'string' ? req.headers['x-request-id'].trim() : '';
+    const requestId = REQUEST_ID_RE.test(incomingReqId) ? incomingReqId : crypto.randomUUID();
+    req.requestId = requestId;
+    res.setHeader('X-Request-Id', requestId);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
 
@@ -355,8 +368,8 @@ export function createApiRouter(): WebRouter {
         res.setHeader('Access-Control-Allow-Origin', origin);
         res.setHeader('Access-Control-Allow-Credentials', 'true');
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
-        res.setHeader('Access-Control-Expose-Headers', 'Retry-After');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, X-Request-Id');
+        res.setHeader('Access-Control-Expose-Headers', 'Retry-After, X-Request-Id');
         res.setHeader('Access-Control-Max-Age', '86400');
       } else {
         console.warn('[Buddy CORS] Blocked origin:', {
@@ -393,8 +406,8 @@ export function createApiRouter(): WebRouter {
 
   // Non-destructive, single-flight PostgreSQL schema guard (instant no-op once verified)
   router.use('/api', async (req, _res, next) => {
-    // Keep /api/health responsive on DB outage (it runs its own single checkDatabaseHealth query)
-    if (req.path === '/api/health') {
+    // Keep /api/health and /api/health/database fast & read-only on DB outage
+    if (req.path === '/api/health' || req.path === '/api/health/database') {
       await next();
       return;
     }
@@ -482,8 +495,23 @@ export function createApiRouter(): WebRouter {
     });
   });
 
-  // Safe database connectivity & schema verification endpoint (PostgreSQL & local SQLite)
-  router.get('/api/health/db', async (_req, res) => {
+  const isDatabaseTimeoutError = (err: unknown): boolean => {
+    if (!err || typeof err !== 'object') return false;
+    const code =
+      'code' in err && typeof (err as { code?: unknown }).code === 'string'
+        ? (err as { code: string }).code
+        : '';
+    if (code === '57014') return true;
+    const msg = err instanceof Error ? err.message : '';
+    return /query read timeout|connection timeout|statement timeout|timeout expired/i.test(msg);
+  };
+
+  const sanitizeDbHealthError = (err: unknown): string => {
+    const raw = err instanceof Error ? err.message : 'Database connection check failed.';
+    return raw.replace(/postgres(?:ql)?:\/\/\S+/gi, '[redacted-database-url]').slice(0, 300);
+  };
+
+  const runDatabaseHealthCheck = async () => {
     const startedAt = Date.now();
     const dbStatus = getDatabaseStatus();
     const requiredTables = [
@@ -528,27 +556,35 @@ export function createApiRouter(): WebRouter {
       }
       const missingTables = connected ? requiredTables.filter((t) => !existingTables.has(t)) : requiredTables;
       const schemaReady = connected && missingTables.length === 0;
-      res.status(schemaReady ? 200 : 503).json({
+      const latencyMs = Date.now() - startedAt;
+      const code = !connected
+        ? 'DATABASE_UNAVAILABLE'
+        : missingTables.length > 0
+        ? 'DATABASE_SCHEMA_MISSING'
+        : undefined;
+      const error = !connected
+        ? 'Database connectivity check returned an unexpected response.'
+        : missingTables.length > 0
+        ? `Database schema is missing table(s): ${missingTables.join(', ')}. Run "npm run db:migrate" against your DATABASE_URL.`
+        : undefined;
+      return {
+        httpStatus: schemaReady ? 200 : 503,
         ok: schemaReady,
         connected,
         schemaReady,
         engine: db.engine,
         durable: dbStatus.durable,
         mode: dbStatus.mode,
-        latencyMs: Date.now() - startedAt,
+        latencyMs,
         tableCount: existingTables.size,
         missingTables,
-        ...(!connected
-          ? { error: 'Database connectivity check returned an unexpected response.' }
-          : missingTables.length > 0
-          ? {
-              code: 'DATABASE_SCHEMA_MISSING',
-              error: `Database schema is missing table(s): ${missingTables.join(', ')}. Run "npm run db:migrate" against your DATABASE_URL.`,
-            }
-          : {}),
-      });
+        ...(code ? { code } : {}),
+        ...(error ? { error } : {}),
+      };
     } catch (err) {
-      res.status(503).json({
+      const timedOut = isDatabaseTimeoutError(err);
+      return {
+        httpStatus: timedOut ? 504 : 503,
         ok: false,
         connected: false,
         schemaReady: false,
@@ -558,9 +594,45 @@ export function createApiRouter(): WebRouter {
         latencyMs: Date.now() - startedAt,
         tableCount: 0,
         missingTables: requiredTables,
-        error: err instanceof Error ? err.message : 'Database connection check failed.',
-      });
+        code: timedOut ? 'DATABASE_TIMEOUT' : 'DATABASE_UNAVAILABLE',
+        error: sanitizeDbHealthError(err),
+      };
     }
+  };
+
+  // Safe database connectivity & schema verification endpoints (PostgreSQL & local SQLite)
+  router.get('/api/health/db', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
+    const result = await runDatabaseHealthCheck();
+    const { httpStatus, ...payload } = result;
+    res.status(httpStatus === 504 ? 503 : httpStatus).json({
+      ...payload,
+      requestId: req.requestId,
+    });
+  });
+
+  router.get('/api/health/database', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
+    const result = await runDatabaseHealthCheck();
+    const normalizedEngine = result.engine === 'postgres' ? 'postgresql' : result.engine;
+    res.status(result.httpStatus === 200 ? 200 : 503).json({
+      ok: result.ok,
+      status: result.ok ? 'ok' : 'error',
+      requestId: req.requestId,
+      ...(result.code ? { code: result.code } : {}),
+      ...(result.error ? { error: result.error } : {}),
+      database: {
+        engine: normalizedEngine,
+        connected: result.connected,
+        schemaReady: result.schemaReady,
+        durable: result.durable,
+        mode: result.mode,
+        latencyMs: result.latencyMs,
+        tableCount: result.tableCount,
+        missingTables: result.missingTables,
+        ...(result.error ? { error: result.error } : {}),
+      },
+    });
   });
 
   router.use('/api/auth', async (_req, res, next) => {
@@ -1475,7 +1547,11 @@ export function createApiRouter(): WebRouter {
       return;
     }
 
+    const requestId = req.requestId ?? crypto.randomUUID();
     let dbErrorCategory: string | null = null;
+    let dbReadMs = 0;
+    let dbWriteMs = 0;
+    let aiMs = 0;
     let savedUserMessage:
       | {
           id: string;
@@ -1498,6 +1574,7 @@ export function createApiRouter(): WebRouter {
         created_at: string;
       }>;
 
+      const dbReadStart = Date.now();
       try {
         conv = await db.queryOne<{ id: string; title: string; language: SupportedLanguage }>(
           `SELECT id, title, language FROM conversations WHERE id = ? AND user_id = ?`,
@@ -1508,6 +1585,7 @@ export function createApiRouter(): WebRouter {
           res.status(404).json({
             success: false,
             code: 'CONVERSATION_NOT_FOUND',
+            requestId,
             error: {
               code: 'CONVERSATION_NOT_FOUND',
               message: 'Conversation not found.',
@@ -1529,6 +1607,8 @@ export function createApiRouter(): WebRouter {
       } catch (dbErr) {
         dbErrorCategory = 'conversation_read_error';
         throw dbErr;
+      } finally {
+        dbReadMs = Date.now() - dbReadStart;
       }
 
       const lang: SupportedLanguage =
@@ -1541,6 +1621,7 @@ export function createApiRouter(): WebRouter {
         Boolean(lastExisting) && lastExisting.role === 'user' && lastExisting.content.trim() === cleanMsg;
 
       let historyForAi: Array<{ role: 'user' | 'assistant'; content: string }>;
+      const userWriteStart = Date.now();
       try {
         if (isRetryingLastUserTurn && lastExisting) {
           savedUserMessage = {
@@ -1582,19 +1663,34 @@ export function createApiRouter(): WebRouter {
       } catch (dbErr) {
         dbErrorCategory = 'message_write_error';
         throw dbErr;
+      } finally {
+        dbWriteMs += Date.now() - userWriteStart;
       }
 
-      const aiResult = await generateBuddyReply({
-        history: historyForAi,
-        userMessage: cleanMsg,
-        language: lang,
-        userName: req.user!.name,
-      });
+      const elapsedBeforeAiMs = Date.now() - startedAt;
+      const aiBudgetMs = Math.min(
+        AI_TOTAL_BUDGET_MS,
+        Math.max(4_000, AI_SERVER_REQUEST_CEILING_MS - elapsedBeforeAiMs)
+      );
+      const aiStart = Date.now();
+      let aiResult: Awaited<ReturnType<typeof generateBuddyReply>>;
+      try {
+        aiResult = await generateBuddyReply({
+          history: historyForAi,
+          userMessage: cleanMsg,
+          language: lang,
+          userName: req.user!.name,
+          budgetMs: aiBudgetMs,
+        });
+      } finally {
+        aiMs = Date.now() - aiStart;
+      }
 
       const userMs = Date.parse(savedUserMessage.created_at);
       const nowBot = new Date(Math.max(Date.now(), (Number.isFinite(userMs) ? userMs : 0) + 1)).toISOString();
       const botMsgId = crypto.randomUUID();
 
+      const botWriteStart = Date.now();
       try {
         await db.batch([
           {
@@ -1612,22 +1708,34 @@ export function createApiRouter(): WebRouter {
       } catch (dbErr) {
         dbErrorCategory = 'message_write_error';
         throw dbErr;
+      } finally {
+        dbWriteMs += Date.now() - botWriteStart;
       }
 
+      const totalMs = Date.now() - startedAt;
       console.info('[Buddy AI Chat]', {
+        requestId,
         endpoint: routePath,
         httpStatus: 200,
+        errorCategory: null,
+        dbReadMs,
+        aiMs,
+        dbWriteMs,
+        totalMs,
+        durationMs: totalMs,
+        aiBudgetMs,
+        retriedLastTurn: isRetryingLastUserTurn,
         model: aiResult.model,
         fallbackUsed: aiResult.fallbackUsed,
         attemptedModels: aiResult.attemptedModels,
         retryCount: aiResult.retryCount,
-        durationMs: Date.now() - startedAt,
         timestamp: new Date().toISOString(),
         emptyResponse: false,
       });
 
       res.status(200).json({
         success: true,
+        requestId,
         reply: aiResult.reply,
         response: aiResult.reply,
         conversationId: conv.id,
@@ -1648,9 +1756,10 @@ export function createApiRouter(): WebRouter {
         title: nextTitle,
       });
     } catch (err) {
-      const durationMs = Date.now() - startedAt;
+      const totalMs = Date.now() - startedAt;
       if (err instanceof AiServiceError) {
         if (savedUserMessage) {
+          const statusWriteStart = Date.now();
           try {
             await getDb().execute(
               `UPDATE conversations
@@ -1660,6 +1769,8 @@ export function createApiRouter(): WebRouter {
             );
           } catch {
             // Never let status persistence override the structured AI error response
+          } finally {
+            dbWriteMs += Date.now() - statusWriteStart;
           }
         }
         if (err.retryAfterSeconds) {
@@ -1673,6 +1784,7 @@ export function createApiRouter(): WebRouter {
           (err.code === 'UPSTREAM_ERROR' && err.statusCode === 503);
         const logFn = isExpectedTransientOrConfig ? console.warn : console.error;
         logFn('[Buddy AI Chat Notice]', {
+          requestId,
           endpoint: routePath,
           rateLimitSource: err.rateLimitSource ?? null,
           httpStatus: err.statusCode,
@@ -1686,13 +1798,18 @@ export function createApiRouter(): WebRouter {
           userMessageSaved: Boolean(savedUserMessage),
           retryAfter: err.retryAfterSeconds ?? null,
           retryCount: err.retryCount ?? 0,
-          durationMs,
+          dbReadMs,
+          aiMs,
+          dbWriteMs,
+          totalMs,
+          durationMs: totalMs,
           timestamp: new Date().toISOString(),
           emptyResponse: err.code === 'AI_EMPTY_RESPONSE',
           dbErrorCategory: null,
         });
         res.status(err.statusCode).json({
           success: false,
+          requestId,
           code: err.code,
           model: err.model ?? currentModel,
           ...(savedUserMessage ? { conversationStatus: 'failed' } : {}),
@@ -1716,38 +1833,58 @@ export function createApiRouter(): WebRouter {
         return;
       }
 
-      const category = dbErrorCategory ?? 'unexpected_server_error';
+      const timedOut = isDatabaseTimeoutError(err);
+      const httpStatus = timedOut ? 504 : 500;
+      const errCode = timedOut ? 'DATABASE_TIMEOUT' : 'AI_SERVICE_ERROR';
+      const category = timedOut ? 'database_timeout' : (dbErrorCategory ?? 'unexpected_server_error');
       if (savedUserMessage && !dbErrorCategory) {
         try {
           await getDb().execute(
             `UPDATE conversations
-             SET last_status = 'failed', last_error_code = 'AI_SERVICE_ERROR', last_error_message = ?, updated_at = ?
+             SET last_status = 'failed', last_error_code = ?, last_error_message = ?, updated_at = ?
              WHERE id = ?`,
-            ['Buddy is temporarily unable to respond. Please try again in a moment.', new Date().toISOString(), convId]
+            [
+              errCode,
+              timedOut
+                ? 'The database took too long to respond. Please tap Retry in a moment.'
+                : 'Buddy is temporarily unable to respond. Please try again in a moment.',
+              new Date().toISOString(),
+              convId,
+            ]
           );
         } catch {
           // ignore
         }
       }
       console.error('[Buddy AI Chat Failure]', {
+        requestId,
+        endpoint: routePath,
         route: routePath,
-        status: 500,
+        httpStatus,
+        status: httpStatus,
         errorCategory: category,
         geminiErrorType: null,
         model: currentModel,
-        durationMs,
+        dbReadMs,
+        aiMs,
+        dbWriteMs,
+        totalMs,
+        durationMs: totalMs,
         emptyResponse: false,
         dbErrorCategory,
       });
-      res.status(500).json({
+      res.status(httpStatus).json({
         success: false,
-        code: 'AI_SERVICE_ERROR',
+        requestId,
+        code: errCode,
         ...(savedUserMessage
           ? { userMessageSaved: true, userMessage: savedUserMessage, conversationStatus: 'failed' }
           : {}),
         error: {
-          code: 'AI_SERVICE_ERROR',
-          message: dbErrorCategory
+          code: errCode,
+          message: timedOut
+            ? 'The database took too long to respond. Please tap Retry in a moment.'
+            : dbErrorCategory
             ? 'Unable to save your conversation right now. Please try again in a moment.'
             : 'Buddy is temporarily unable to respond. Please try again in a moment.',
         },
@@ -3400,6 +3537,23 @@ export function createApiRouter(): WebRouter {
       }
       return;
     }
+    if (isDatabaseTimeoutError(err)) {
+      console.error('[Buddy Elder AI Database Timeout]', {
+        requestId: req.requestId,
+        endpoint: req.path,
+        method: req.method,
+        code: pgCode ?? 'TIMEOUT',
+      });
+      if (!res.headersSent) {
+        res.status(504).json({
+          success: false,
+          code: 'DATABASE_TIMEOUT',
+          requestId: req.requestId,
+          error: 'The database took too long to respond. Please tap Retry in a moment.',
+        });
+      }
+      return;
+    }
     if (
       pgCode === 'ECONNREFUSED' ||
       pgCode === 'ENOTFOUND' ||
@@ -3409,6 +3563,7 @@ export function createApiRouter(): WebRouter {
       pgCode === '53300'
     ) {
       console.error('[Buddy Elder AI Database Connection Error]', {
+        requestId: req.requestId,
         endpoint: req.path,
         code: pgCode,
       });
@@ -3416,12 +3571,14 @@ export function createApiRouter(): WebRouter {
         res.status(503).json({
           success: false,
           code: 'DATABASE_UNAVAILABLE',
+          requestId: req.requestId,
           error: 'Could not connect to the database right now. Verify DATABASE_URL and try again shortly.',
         });
       }
       return;
     }
     console.error('[Buddy Elder AI API Error]', {
+      requestId: req.requestId,
       endpoint: req.path,
       method: req.method,
       message,
@@ -3432,6 +3589,7 @@ export function createApiRouter(): WebRouter {
       res.status(500).json({
         success: false,
         code: 'SERVER_ERROR',
+        requestId: req.requestId,
         error: hideInternalError ? 'Unexpected server error.' : message,
       });
     }

@@ -7,6 +7,9 @@ import {
 
 export { SESSION_COOKIE_NAME };
 
+export const DEFAULT_API_TIMEOUT_MS = 15_000;
+export const AI_CHAT_TIMEOUT_MS = 28_000;
+
 export interface SavedErrorUserMessage {
   id: string;
   conversation_id?: string;
@@ -567,7 +570,7 @@ async function apiRequestOnce<T>(
 
   const targetUrl = buildApiUrl(baseUrl, path);
   const normalizedPath = targetUrl.startsWith('http') ? new URL(targetUrl).pathname : targetUrl;
-  const timeoutMs = options.timeoutMs ?? 35_000;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_API_TIMEOUT_MS;
   const controller = new AbortController();
   const externalSignal = options.signal;
   let timedOut = false;

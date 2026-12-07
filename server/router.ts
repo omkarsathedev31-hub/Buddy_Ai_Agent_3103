@@ -25,6 +25,7 @@ export interface RouterRequest {
   sessionId?: string;
   sessionExpiresAt?: string;
   sessionTokenHash?: string;
+  requestId?: string;
 }
 
 export class RouterResponse {

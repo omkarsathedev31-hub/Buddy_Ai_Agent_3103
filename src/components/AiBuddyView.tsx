@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import type { SupportedLanguage } from '../../shared/types.ts';
 import { useApp } from '../contexts/AppContext.tsx';
-import { ApiError, apiRequest } from '../lib/api.ts';
+import { AI_CHAT_TIMEOUT_MS, ApiError, apiRequest } from '../lib/api.ts';
 import { LANGUAGE_LABELS, t } from '../lib/i18n.ts';
 import {
   isSpeechRecognitionSupported,
@@ -319,7 +319,7 @@ export function AiBuddyView() {
         }>(`/api/ai/conversations/${cid}/messages`, {
           method: 'POST',
           body: { message: content, language: chatLang },
-          timeoutMs: 40_000,
+          timeoutMs: AI_CHAT_TIMEOUT_MS,
         });
 
       let res;
