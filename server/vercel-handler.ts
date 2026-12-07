@@ -1,7 +1,16 @@
 import type http from 'node:http';
 import { getSharedApiRouter } from './app.ts';
 import { runWithDb, type DbClient } from './db.ts';
-import { runWithRuntimeEnv } from './env.ts';
+import { isProductionRuntime, runWithRuntimeEnv } from './env.ts';
+
+const MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024; // 2 MB
+
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super('Request body exceeds the 2 MB size limit.');
+    this.name = 'PayloadTooLargeError';
+  }
+}
 
 export type VercelIncomingRequest = http.IncomingMessage & {
   body?: unknown;
@@ -38,19 +47,38 @@ async function readRequestBodyBytes(req: VercelIncomingRequest): Promise<Uint8Ar
     return undefined;
   }
 
+  const declaredLen = Number(req.headers['content-length']);
+  if (Number.isFinite(declaredLen) && declaredLen > MAX_REQUEST_BODY_BYTES) {
+    throw new PayloadTooLargeError();
+  }
+
   if (req.readableEnded) {
-    return readPreparsedBody(req);
+    const preparsed = readPreparsedBody(req);
+    if (preparsed && preparsed.byteLength > MAX_REQUEST_BODY_BYTES) {
+      throw new PayloadTooLargeError();
+    }
+    return preparsed;
   }
 
   const chunks: Buffer[] = [];
+  let totalBytes = 0;
   for await (const chunk of req) {
-    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+    totalBytes += buf.length;
+    if (totalBytes > MAX_REQUEST_BODY_BYTES) {
+      throw new PayloadTooLargeError();
+    }
+    chunks.push(buf);
   }
   if (chunks.length > 0) {
     return Buffer.concat(chunks);
   }
 
-  return readPreparsedBody(req);
+  const preparsed = readPreparsedBody(req);
+  if (preparsed && preparsed.byteLength > MAX_REQUEST_BODY_BYTES) {
+    throw new PayloadTooLargeError();
+  }
+  return preparsed;
 }
 
 function buildWebHeaders(nodeHeaders: http.IncomingHttpHeaders): Headers {
@@ -280,8 +308,25 @@ export async function handleVercelRequest(
 
     await writeWebResponse(webRes, res);
   } catch (err) {
-    console.error('[Buddy Vercel Function Error]', err instanceof Error ? err.message : String(err));
+    if (err instanceof PayloadTooLargeError) {
+      if (!res.headersSent) {
+        res.statusCode = 413;
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store, max-age=0');
+        res.end(
+          JSON.stringify({
+            success: false,
+            code: 'PAYLOAD_TOO_LARGE',
+            error: err.message,
+          })
+        );
+      }
+      return;
+    }
+    const errMsg = err instanceof Error ? err.message : 'Unexpected server error.';
+    console.error('[Buddy Vercel Function Error]', errMsg);
     if (!res.headersSent) {
+      const hideDetails = isProductionRuntime() || Boolean(process.env.VERCEL);
       res.statusCode = 500;
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.setHeader('Cache-Control', 'no-store, max-age=0');
@@ -289,7 +334,7 @@ export async function handleVercelRequest(
         JSON.stringify({
           success: false,
           code: 'SERVER_ERROR',
-          error: process.env.NODE_ENV === 'production' ? 'Unexpected server error.' : err instanceof Error ? err.message : 'Unexpected server error.',
+          error: hideDetails ? 'Unexpected server error.' : errMsg,
         })
       );
     }

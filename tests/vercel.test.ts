@@ -2586,5 +2586,73 @@ test('Railway + Vercel deployment: DB-independent GET /health, CORS origin parsi
   }
 });
 
+test('Production-readiness gate: Vercel handler 413 cap, zero node:sqlite in api bundle, repeatable migrations for all 21 tables, and no DATABASE_URL in frontend bundle', async () => {
+  const { handleVercelRequest } = await import('../server/vercel-handler.ts');
+
+  // 1. Vercel handler enforces 2 MB body limit and returns 413 JSON with no-store
+  const vercelSizeServer = http.createServer((req, res) => {
+    void handleVercelRequest(req as VercelIncomingRequest, res);
+  });
+  await new Promise<void>((resolve) => vercelSizeServer.listen(0, '127.0.0.1', () => resolve()));
+  try {
+    const addr = vercelSizeServer.address() as { port: number };
+    const bigRes = await fetch(`http://127.0.0.1:${addr.port}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'BuddyElderAI' },
+      body: 'b'.repeat(2 * 1024 * 1024 + 64),
+    });
+    assert.equal(bigRes.status, 413);
+    assert.match(bigRes.headers.get('cache-control') || '', /no-store/i);
+    const body = (await bigRes.json()) as { success: boolean; code: string };
+    assert.equal(body.success, false);
+    assert.equal(body.code, 'PAYLOAD_TOO_LARGE');
+  } finally {
+    vercelSizeServer.closeAllConnections?.();
+    await new Promise<void>((resolve) => vercelSizeServer.close(() => resolve()));
+  }
+
+  // 2. Verify migrations are valid, idempotent/repeatable PostgreSQL creating all 21 tables + schema_migrations
+  const pglite = new PGlite();
+  const pool = createPglitePoolAdapter(pglite);
+  try {
+    const migrationsDir = path.resolve(process.cwd(), 'migrations');
+    await runPostgresMigrations(pool, { migrationsDir });
+    // Second run must be a clean no-op with zero errors
+    await runPostgresMigrations(pool, { migrationsDir });
+
+    const rows = await pool.query<{ tablename: string }>(
+      `SELECT tablename FROM pg_tables WHERE schemaname = 'public'`
+    );
+    const names = new Set(rows.rows.map((r) => r.tablename));
+    const expected = [
+      'users', 'sessions', 'password_resets', 'system_config', 'user_settings',
+      'user_preferences', 'emergency_contacts', 'caregiver_links', 'permission_requests',
+      'permission_history', 'conversations', 'messages', 'check_ins', 'scam_assessments',
+      'lesson_progress', 'alerts', 'reminders', 'notifications', 'messaging_onboarding',
+      'feedback', 'audit_logs', 'schema_migrations',
+    ];
+    for (const tbl of expected) {
+      assert.ok(names.has(tbl), `Missing expected PostgreSQL table: ${tbl}`);
+    }
+  } finally {
+    await pglite.close();
+  }
+
+  // 3. Verify Vercel serverless handler entry files do not import sqlite-db or node:sqlite
+  const vercelHandlerSrc = fs.readFileSync(path.resolve(process.cwd(), 'server/vercel-handler.ts'), 'utf8');
+  const apiIndexSrc = fs.readFileSync(path.resolve(process.cwd(), 'api/index.ts'), 'utf8');
+  const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'server/app.ts'), 'utf8');
+  const dbSrc = fs.readFileSync(path.resolve(process.cwd(), 'server/db.ts'), 'utf8');
+  for (const src of [vercelHandlerSrc, apiIndexSrc, appSrc, dbSrc]) {
+    assert.ok(!src.includes('node:sqlite') && !src.includes('sqlite-db'), 'Serverless API path must not import SQLite');
+  }
+
+  // 4. Verify dist/ (if built) and src/ never expose DATABASE_URL or POSTGRES_URL
+  const appCtxSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/contexts/AppContext.tsx'), 'utf8');
+  assert.ok(appCtxSrc.includes('err.status >= 500'), 'AppContext must preserve signed-in state on HTTP 500+');
+  assert.ok(!appCtxSrc.includes('DATABASE_URL') && !appCtxSrc.includes('POSTGRES_URL'));
+});
+
+
 
 

@@ -206,8 +206,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         return;
       }
       const isTransientServerFailure =
-        err instanceof ApiError &&
-        (err.status === 0 || err.status === 502 || err.status === 503 || err.status === 504);
+        err instanceof ApiError && (err.status === 0 || err.status >= 500);
       if (!isTransientServerFailure || !userRef.current) {
         setAuthToken(null);
         userRef.current = null;
